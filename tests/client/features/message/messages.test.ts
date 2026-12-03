@@ -84,7 +84,7 @@ describe('message builders', () => {
 		expect(nodes).toHaveLength(2)
 		expect(nodes[0]!.attrs).toEqual({ id: 'A', to: BOB, t: '1700000000', type: 'read' })
 		expect(
-			(nodes[0]!.content as { content: { attrs: { id: string } }[] }[])[0]!.content.map(
+			(nodes[0]!.content as unknown as { content: { attrs: { id: string } }[] }[])[0]!.content.map(
 				(i) => i.attrs.id,
 			),
 		).toEqual(['B'])

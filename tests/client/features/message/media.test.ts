@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, hkdfSync } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { decodeMsg, kids, world } from '../../../helpers/world.testkit.js'
 import {
@@ -10,10 +10,14 @@ import {
 	encryptMedia,
 	fetchStickerPack,
 	mediaKeys,
+	mediaKeysForLabel,
+	isUploadableMedia,
+	markReuploaded,
 	mediaMessage,
 	mediaOf,
 	MediaVerificationError,
 	parseMediaConn,
+	rawMedia,
 	thumbnailOf,
 	uploadMedia,
 	uploadToken,
@@ -36,7 +40,7 @@ describe('media crypto', () => {
 	it('rejects tampering, the wrong key and the wrong media type', () => {
 		const enc = encryptMedia(plain, 'video')
 		const bad = Buffer.from(enc.encrypted)
-		bad[3] ^= 1
+		bad[3] = bad[3]! ^ 1
 		expect(() => decryptMedia(bad, enc.mediaKey, 'video')).toThrow(/MAC/)
 		expect(() => decryptMedia(enc.encrypted, Buffer.alloc(32, 1), 'video')).toThrow()
 		expect(() => decryptMedia(enc.encrypted, enc.mediaKey, 'document')).toThrow() // different HKDF label
@@ -403,6 +407,43 @@ describe('media messages', () => {
 		expect(mediaOf({ conversation: 'x' })).toBeUndefined()
 	})
 
+	it('treats media whose fileEncSha256 equals fileSha256 as unencrypted, keeping the mediaKey', async () => {
+		const raw = rawMedia(plain)
+		const key = Buffer.alloc(32, 1)
+		const found = mediaOf({
+			imageMessage: {
+				directPath: '/p',
+				mediaKey: key.toString('base64'),
+				fileSha256: raw.fileSha256.toString('base64'),
+				fileEncSha256: raw.fileEncSha256.toString('base64'),
+			},
+		})!
+		expect(found.ref.unencrypted).toBe(true)
+		// The key is shared with the media-retry path, so it must survive.
+		expect(Buffer.from(found.ref.mediaKey).equals(key)).toBe(true)
+		expect(found.ref.fileEncSha256).toBeDefined()
+		const fakeFetch = (async () => new Response(new Uint8Array(raw.encrypted))) as unknown as typeof fetch
+		expect((await downloadMedia(found.ref, 'image', fakeFetch)).equals(plain)).toBe(true)
+		// Still verified against the plaintext hash: tampered bytes are rejected.
+		const bad = Buffer.from(raw.encrypted)
+		bad[0] = bad[0]! ^ 1
+		const badFetch = (async () => new Response(new Uint8Array(bad))) as unknown as typeof fetch
+		await expect(downloadMedia(found.ref, 'image', badFetch)).rejects.toThrow(MediaVerificationError)
+	})
+
+	it('keeps media with distinct hashes encrypted', () => {
+		const enc = encryptMedia(plain, 'image')
+		const found = mediaOf({
+			imageMessage: {
+				directPath: '/p',
+				mediaKey: enc.mediaKey.toString('base64'),
+				fileSha256: enc.fileSha256.toString('base64'),
+				fileEncSha256: enc.fileEncSha256.toString('base64'),
+			},
+		})!
+		expect(found.ref.unencrypted).toBeUndefined()
+	})
+
 	it('resolves media inside FutureProofMessage wrappers (audio sticker, view-once)', () => {
 		const enc = encryptMedia(plain, 'sticker')
 		const sticker = {
@@ -455,6 +496,149 @@ describe('media messages', () => {
 	})
 })
 
+describe('group-history bundles', () => {
+	it('derives keys from the bare "Group History" info string, not the wrapped label shape', () => {
+		const key = Buffer.alloc(32, 9)
+		const okm = Buffer.from(hkdfSync('sha256', key, Buffer.alloc(0), 'Group History', 112))
+		const k = mediaKeys(key, 'group-history')
+		expect(k.iv.equals(okm.subarray(0, 16))).toBe(true)
+		expect(k.cipherKey.equals(okm.subarray(16, 48))).toBe(true)
+		expect(k.macKey.equals(okm.subarray(48, 80))).toBe(true)
+		expect(k.cipherKey.equals(mediaKeysForLabel(key, 'Group History').cipherKey)).toBe(false)
+	})
+
+	it('round-trips a bundle and refuses to decrypt it as another blob type', () => {
+		const enc = encryptMedia(plain, 'group-history')
+		const expectHashes = { fileSha256: enc.fileSha256, fileEncSha256: enc.fileEncSha256 }
+		expect(decryptMedia(enc.encrypted, enc.mediaKey, 'group-history', expectHashes).equals(plain)).toBe(
+			true,
+		)
+		expect(() => decryptMedia(enc.encrypted, enc.mediaKey, 'md-msg-hist', expectHashes)).toThrow(
+			MediaVerificationError,
+		)
+	})
+
+	it('finds a bundle in a received message, also inside a wrapper, and it is not uploadable', () => {
+		const enc = encryptMedia(plain, 'group-history')
+		const bundle = {
+			directPath: '/p',
+			mediaKey: enc.mediaKey.toString('base64'),
+			fileSha256: enc.fileSha256.toString('base64'),
+			fileEncSha256: enc.fileEncSha256.toString('base64'),
+		}
+		const found = mediaOf({ messageHistoryBundle: bundle })!
+		expect(found.type).toBe('group-history')
+		expect(Buffer.from(found.ref.mediaKey).equals(enc.mediaKey)).toBe(true)
+		expect(mediaOf({ ephemeralMessage: { message: { messageHistoryBundle: bundle } } })?.type).toBe(
+			'group-history',
+		)
+		expect(isUploadableMedia(found.type)).toBe(false)
+		expect(isUploadableMedia('image')).toBe(true)
+	})
+
+	it('downloads a bundle end to end', async () => {
+		const enc = encryptMedia(plain, 'group-history')
+		const fakeFetch = (async () => new Response(new Uint8Array(enc.encrypted))) as unknown as typeof fetch
+		const found = mediaOf({
+			messageHistoryBundle: {
+				directPath: '/p',
+				mediaKey: enc.mediaKey.toString('base64'),
+				fileSha256: enc.fileSha256.toString('base64'),
+				fileEncSha256: enc.fileEncSha256.toString('base64'),
+			},
+		})!
+		expect((await downloadMedia(found.ref, found.type, fakeFetch)).equals(plain)).toBe(true)
+	})
+})
+
+describe('re-uploaded downloads', () => {
+	const stale = new Uint8Array(32).fill(0xee)
+	const serve = (body: Uint8Array) =>
+		(async () => new Response(new Uint8Array(body))) as unknown as typeof fetch
+	const ref = (enc: ReturnType<typeof encryptMedia>, over: object = {}) => ({
+		directPath: '/v/t62/reupload.enc',
+		mediaKey: enc.mediaKey,
+		fileSha256: enc.fileSha256,
+		fileEncSha256: stale,
+		fileLength: enc.fileLength,
+		...over,
+	})
+
+	it('skips the stale ciphertext hash but keeps the MAC and the plaintext hash', async () => {
+		const enc = encryptMedia(plain, 'video')
+		const f = serve(enc.encrypted)
+		expect((await downloadMedia(ref(enc, { reupload: true }), 'video', f)).equals(plain)).toBe(true)
+		// Without the flag the stale digest is still enforced.
+		await expect(downloadMedia(ref(enc), 'video', f)).rejects.toThrow(/encrypted media hash/)
+		await expect(
+			downloadMedia(ref(enc, { reupload: true, fileSha256: new Uint8Array(32).fill(1) }), 'video', f),
+		).rejects.toThrow(/media hash mismatch/)
+		await expect(
+			downloadMedia(ref(enc, { reupload: true, mediaKey: Buffer.alloc(32, 5) }), 'video', f),
+		).rejects.toThrow(/MAC/)
+	})
+
+	it('keeps enforcing the ciphertext digest when there is no plaintext hash to fall back on', async () => {
+		const enc = encryptMedia(plain, 'video')
+		const r = ref(enc, { reupload: true })
+		delete (r as { fileSha256?: unknown }).fileSha256
+		await expect(downloadMedia(r, 'video', serve(enc.encrypted))).rejects.toThrow(
+			/encrypted media hash/,
+		)
+	})
+
+	it('refuses a ref that is both re-uploaded and unencrypted', async () => {
+		const enc = encryptMedia(plain, 'video')
+		await expect(
+			downloadMedia(ref(enc, { reupload: true, unencrypted: true }), 'video', serve(enc.encrypted)),
+		).rejects.toThrow(/cannot also be unencrypted/)
+	})
+
+	it('markReuploaded points the media at the new path and mediaOf reads the flag', () => {
+		const enc = encryptMedia(plain, 'image')
+		const body = {
+			directPath: '/old',
+			mediaKey: enc.mediaKey.toString('base64'),
+			fileSha256: enc.fileSha256.toString('base64'),
+			fileEncSha256: enc.fileEncSha256.toString('base64'),
+		}
+		expect(mediaOf({ imageMessage: body })!.ref.reupload).toBeUndefined()
+		const fresh = markReuploaded({ imageMessage: body }, '/new', 'https://mmg.whatsapp.net/new')!
+		const found = mediaOf(fresh)!
+		expect(found.ref.reupload).toBe(true)
+		expect(found.ref.directPath).toBe('/new')
+		expect(Buffer.from(found.ref.mediaKey).equals(enc.mediaKey)).toBe(true)
+		expect(body.directPath).toBe('/old') // the original message is not mutated
+		// Wrapped media (view-once, audio sticker) is patched at its real location, not dropped.
+		const wrapped = markReuploaded(
+			{ viewOnceMessage: { message: { imageMessage: body } } },
+			'/new',
+			'https://mmg.whatsapp.net/new',
+		)!
+		expect(mediaOf(wrapped)?.ref).toMatchObject({ directPath: '/new', reupload: true })
+		expect(markReuploaded({ conversation: 'x' }, '/new', 'u')).toBeUndefined()
+	})
+
+	it('never marks unencrypted (equal-hash) media as re-uploaded', () => {
+		const raw = rawMedia(plain)
+		const fresh = markReuploaded(
+			{
+				imageMessage: {
+					directPath: '/old',
+					mediaKey: Buffer.alloc(32, 1).toString('base64'),
+					fileSha256: raw.fileSha256.toString('base64'),
+					fileEncSha256: raw.fileEncSha256.toString('base64'),
+				},
+			},
+			'/new',
+			'https://mmg.whatsapp.net/new',
+		)!
+		const found = mediaOf(fresh)!
+		expect(found.ref.unencrypted).toBe(true)
+		expect(found.ref.reupload).toBeUndefined()
+	})
+})
+
 describe('thumbnailOf', () => {
 	it('reads an encrypted thumbnail (a real 32 byte mediaKey required alongside encSha256)', () => {
 		const key = Buffer.alloc(32, 7)
@@ -494,6 +678,16 @@ describe('thumbnailOf', () => {
 		expect(ref.mediaKey.length).toBe(0)
 		expect(ref.fileEncSha256).toBeUndefined()
 		expect(ref.unencrypted).toBe(true)
+	})
+
+	it('treats a thumbnail whose encSha256 equals its sha256 as unencrypted, even with no mediaKey', () => {
+		const h = createHash('sha256').update('thumb').digest().toString('base64')
+		const ref = thumbnailOf({
+			imageMessage: { thumbnailDirectPath: '/t/3', thumbnailSha256: h, thumbnailEncSha256: h },
+		})!
+		expect(ref.unencrypted).toBe(true)
+		expect(ref.mediaKey.length).toBe(0)
+		expect(Buffer.from(ref.fileSha256!).toString('base64')).toBe(h)
 	})
 
 	it('is undefined for a message with no thumbnail', () => {

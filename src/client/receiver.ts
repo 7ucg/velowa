@@ -23,6 +23,36 @@ const UPLOAD_PREKEY_COUNT = 30
 const MAX_RETRIES = 5
 const REQUEST_TIMEOUT_MS = 20_000
 
+/** `PeerDataOperationRequestType` values an answer can echo (the receiver reads enums as numbers). */
+const PDO_PLACEHOLDER_MESSAGE_RESEND = 4
+const PDO_FULL_HISTORY_SYNC_ON_DEMAND = 6
+// The primary's LID-migration push carries one entry per contact; bound it so a bad payload can't balloon the map.
+const MAX_LID_MIGRATION_PAYLOAD_BYTES = 8 * 1024 * 1024
+const MAX_LID_MIGRATION_MAPPINGS = 100_000
+
+/** What the phone says about a full-history request (`FullHistorySyncOnDemandResponseCode`). */
+const FULL_HISTORY_RESPONSE_CODES = [
+	'REQUEST_SUCCESS',
+	'REQUEST_TIME_EXPIRED',
+	'DECLINED_SHARING_HISTORY',
+	'GENERIC_ERROR',
+	'ERROR_REQUEST_ON_NON_SMB_PRIMARY',
+	'ERROR_HOSTED_DEVICE_NOT_CONNECTED',
+	'ERROR_HOSTED_DEVICE_LOGIN_TIME_NOT_SET',
+	'ERROR_MULTI_PROVIDER_NOT_CONFIGURED',
+] as const
+/** The phone's answer code to a full-history request; `UNKNOWN` for a code newer than this list. */
+export type FullHistorySyncResponseCode = (typeof FULL_HISTORY_RESPONSE_CODES)[number] | 'UNKNOWN'
+
+/** The phone's answer to `requestFullHistorySync`. */
+export interface FullHistorySyncResponse {
+	/** The id `requestFullHistorySync` returned (echoed from the request metadata). */
+	requestId?: string
+	/** Stanza id of the request this answers. */
+	stanzaId?: string
+	responseCode?: FullHistorySyncResponseCode
+}
+
 /** `Message.SecretEncryptedMessage.SecretEncType` wire numbers (proto enum), for the ones `comment.ts` names.
  * `0` (UNKNOWN) and `3` (MESSAGE_SCHEDULE) are deliberately absent - see `#secretEncrypted`. */
 const SECRET_ENC_TYPE_BY_NUMBER: Record<number, SecretEncType> = {
@@ -100,7 +130,9 @@ export interface ReceiverDeps {
 	}): void
 	/**
 	 * A message arrived with no content for this device: a view-once photo or video (`<unavailable type="view_once"/>`)
-	 * is only ever shown on the phone, so there is nothing to decrypt and nothing to ask for again.
+	 * is only ever shown on the phone, so there is nothing to decrypt and nothing to ask for again. Also a bot
+	 * reply that cannot be opened (`reason: 'bot'`): its key is the secret of the message it answers, which this
+	 * device does not know, and a retry can never supply it.
 	 */
 	onUnavailable?(m: {
 		id: string
@@ -108,13 +140,15 @@ export interface ReceiverDeps {
 		participant?: string
 		timestamp?: number
 		pushName?: string
-		/** The stanza's `<unavailable type>`, e.g. `view_once`. */
+		/** The stanza's `<unavailable type>`, e.g. `view_once`, or `bot` for an unopenable bot reply. */
 		reason: string
 		/** The stanza's own `type` (`media`, `text`, ...). */
 		kind?: string
 	}): void
 	/** The phone answered a request for a message we could not read (a "placeholder"): the message, as WebMessageInfo bytes. */
 	onResentMessage?(webMessageInfo: Uint8Array): void
+	/** Our primary phone answered an on-demand full-history request (the history itself follows as ordinary chunks). */
+	onFullHistorySyncResponse?(r: FullHistorySyncResponse): void
 	/** The phone announced a history chunk (`historySyncNotification`). */
 	onHistory?(n: {
 		ref: {
@@ -194,8 +228,25 @@ export function unpadRandomMax16(data: Uint8Array): Uint8Array {
 	return data.subarray(0, data.length - pad)
 }
 
-/** `<ack>` for a received message / receipt / notification (WA Web's sendAck). */
-export function buildAck(node: BinaryNode, meId?: string): BinaryNode {
+/** Ack error for a bot reply whose original message's secret is not known here: it can never be opened. */
+const NACK_MISSING_MESSAGE_SECRET = 495
+/** User part of Meta AI's hidden side-chat bot JID (`<user>@bot`). */
+const META_AI_SIDE_CHAT_USER = '2942131436135992'
+
+/**
+ * Replies in Meta AI's side chat are keyed from the secret of a prompt that is never sent to linked devices,
+ * so they can never be opened here. Compared on the decoded user/server, not as a raw string.
+ */
+function isMetaAiSideChat(jid: string): boolean {
+	const d = jidDecode(jid)
+	return d?.server === 'bot' && d.user === META_AI_SIDE_CHAT_USER
+}
+
+/**
+ * `<ack>` for a received message / receipt / notification (WA Web's sendAck). With `error` the ack is a nack
+ * (`error="<code>"`): the server then drops the stanza instead of waiting for a retry.
+ */
+export function buildAck(node: BinaryNode, meId?: string, error?: number): BinaryNode {
 	const from = node.attrs['from'] ?? ''
 	const participant = node.attrs['participant']
 	// WA Web's own ack for <notification type="encrypt"> (prekey-low-count, digest-key, identity-change)
@@ -208,6 +259,7 @@ export function buildAck(node: BinaryNode, meId?: string): BinaryNode {
 	if (node.attrs['recipient']) attrs['recipient'] = node.attrs['recipient']
 	if (node.attrs['type'] && !isEncryptNotification) attrs['type'] = node.attrs['type']
 	if (node.tag === 'message' && meId) attrs['from'] = meId
+	if (error !== undefined) attrs['error'] = String(error)
 	return { tag: 'ack', attrs }
 }
 
@@ -223,6 +275,18 @@ export class IqError extends Error {
 		super(`iq error: ${JSON.stringify(node.content)}`)
 		this.name = 'IqError'
 		this.code = err?.attrs['code']
+	}
+}
+
+/**
+ * Rejection of a request (iq, message ack, call ack) that was still waiting for the server when the socket
+ * closed. The server may already have acted on the stanza (the answer is simply lost), so the outcome is
+ * unknown: re-read the state (e.g. re-sync the app-state collection) before retrying a write.
+ */
+export class ConnectionClosedError extends Error {
+	constructor(message = 'connection closed before the server answered') {
+		super(message)
+		this.name = 'ConnectionClosedError'
 	}
 }
 
@@ -352,6 +416,19 @@ export class Receiver {
 	/** Wait for everything queued so far (used by tests). */
 	idle(): Promise<void> {
 		return this.#queue
+	}
+
+	/**
+	 * Reject every request still waiting for an answer (iqs, message acks, call acks) and forget it. Called when the
+	 * socket closes: stanza ids belong to one connection, so nothing in flight can be answered any more, and
+	 * waiting out the timeout would only delay the caller (or let it carry on against a reconnected socket).
+	 */
+	failPending(reason: Error = new ConnectionClosedError()): void {
+		for (const map of [this.#pending, this.#acks, this.#callAcks]) {
+			const waiting = [...map.values()]
+			map.clear()
+			for (const w of waiting) w.reject(reason)
+		}
 	}
 
 	nextId(): string {
@@ -592,6 +669,7 @@ export class Receiver {
 		let decrypted = 0
 		let retryable = 0
 		const failures: string[] = []
+		let msmsgFailed = false
 		for (const enc of ordered) {
 			const type = enc.attrs['type'] ?? ''
 			// A retry can re-key Signal envelopes, but never a Meta AI msmsg (its key is the original message's secret).
@@ -630,12 +708,24 @@ export class Receiver {
 				this.d.onMessage?.(decoded)
 			} catch (error) {
 				failures.push(`${type}: ${(error as Error).message}`)
-				logger.event('message.decrypt-failed', { id, from, participant, type, error })
+				if (type === 'msmsg') msmsgFailed = true
+				// Every side-chat reply fails by design, so it is not logged as an ordinary decrypt failure.
+				const sideChat = type === 'msmsg' && isMetaAiSideChat(from)
+				logger.event(sideChat ? 'message.side-chat-undecryptable' : 'message.decrypt-failed', {
+					id,
+					from,
+					participant,
+					type,
+					error,
+				})
 			}
 		}
+		// A stanza made only of msmsg payloads, none of which opened: nothing else stands for the message.
+		const botOnlyFailed =
+			msmsgFailed && decrypted === 0 && ordered.every((e) => e.attrs['type'] === 'msmsg')
 
 		const unavailable = children(node, 'unavailable')[0]
-		if (unavailable && ordered.length === 0 && id && from) {
+		const emitUnavailable = (reason: string) => {
 			const ts = Number(node.attrs['t'])
 			this.d.onUnavailable?.({
 				id,
@@ -643,17 +733,25 @@ export class Receiver {
 				...(participant && { participant }),
 				...(ts && { timestamp: ts }),
 				...(node.attrs['notify'] && { pushName: node.attrs['notify'] }),
-				reason: (unavailable.attrs['type'] ?? 'unknown').slice(0, 32),
+				reason,
 				...(node.attrs['type'] && { kind: node.attrs['type'] }),
 			})
 		}
+		if (unavailable && ordered.length === 0 && id && from)
+			emitUnavailable((unavailable.attrs['type'] ?? 'unknown').slice(0, 32))
+		// Once per stanza, however many msmsg children failed. The side chat stays silent (hidden in the official
+		// client), and this is never an `undecryptable` event: asking the phone cannot supply this device's secret.
+		else if (botOnlyFailed && id && from && !isMetaAiSideChat(from)) emitUnavailable('bot')
 		if (failures.length > 0 && decrypted === 0 && retryable > 0) await this.#sendRetry(node)
 		else if (decrypted > 0 && node.attrs['type'] !== 'peer_msg' && !from.endsWith('@newsletter')) {
 			const attrs: Record<string, string> = { id, to: from }
 			if (participant) attrs['participant'] = participant
 			this.#sendSafe({ tag: 'receipt', attrs })
 		}
-		this.#sendSafe(buildAck(node, this.d.creds.me?.id))
+		// A bot reply that can never be opened is nacked (missing message secret) so the server stops redelivering it.
+		this.#sendSafe(
+			buildAck(node, this.d.creds.me?.id, botOnlyFailed ? NACK_MISSING_MESSAGE_SECRET : undefined),
+		)
 	}
 
 	/**
@@ -872,6 +970,51 @@ export class Receiver {
 		}
 	}
 
+	/**
+	 * The primary phone pushes its phone-number -> LID pairs for every contact once the account is LID-addressed.
+	 * A forged pair would redirect our Signal sessions, so only the primary (device 0) of our own account counts.
+	 */
+	#applyLidMigrationMapping(node: BinaryNode, author: string, payload: Uint8Array): void {
+		const { logger, lids } = this.d
+		let primary = false
+		try {
+			primary = jidDecode(author).device === 0
+		} catch {
+			/* malformed author: rejected below */
+		}
+		if (!this.#isOwnPeer(node, author) || !primary) {
+			logger.event('lid.migration-rejected', { author })
+			return
+		}
+		if (payload.length > MAX_LID_MIGRATION_PAYLOAD_BYTES) {
+			logger.event('lid.migration-rejected', { author, reason: 'too-large', bytes: payload.length })
+			return
+		}
+		try {
+			const T = protoType('LIDMigrationMappingSyncPayload')
+			const obj = T.toObject(T.decode(payload), { longs: String }) as {
+				pnToLidMappings?: { pn?: string; assignedLid?: string; latestLid?: string }[]
+			}
+			const all = obj.pnToLidMappings ?? []
+			const pairs: [string, string][] = []
+			for (const m of all.slice(0, MAX_LID_MIGRATION_MAPPINGS)) {
+				// latestLid is only set when the account's LID changed after the first assignment; 0 means unset.
+				const lid = m.latestLid && m.latestLid !== '0' ? m.latestLid : m.assignedLid
+				if (!m.pn || m.pn === '0' || !lid || lid === '0') continue
+				pairs.push([`${m.pn}@${S_WHATSAPP_NET}`, `${lid}@lid`])
+			}
+			// One save for the whole push: the map file is rewritten whole and this runs in the stanza queue.
+			const learned = lids.setMany(pairs)
+			logger.event('lid.migration-mapping', {
+				count: all.length,
+				learned,
+				...(all.length > MAX_LID_MIGRATION_MAPPINGS && { truncated: true }),
+			})
+		} catch (e) {
+			logger.event('lid.migration-invalid', { error: (e as Error).message })
+		}
+	}
+
 	/** A peer-category stanza (the phone talking to its linked devices) from our own account. */
 	#isOwnPeer(node: BinaryNode, author: string): boolean {
 		return node.attrs['category'] === 'peer' && this.#isOwnAccount(author)
@@ -969,8 +1112,15 @@ export class Receiver {
 			messageContextInfo?: { messageSecret?: Buffer }
 			protocolMessage?: {
 				peerDataOperationRequestResponseMessage?: {
+					// Enums are numeric here (no `enums: String` on this view).
+					peerDataOperationRequestType?: number
+					stanzaId?: string
 					peerDataOperationResult?: {
 						placeholderMessageResendResponse?: { webMessageInfoBytes?: Buffer }
+						fullHistorySyncOnDemandRequestResponse?: {
+							requestMetadata?: { requestId?: string }
+							responseCode?: number
+						}
 					}[]
 				}
 				historySyncNotification?: Record<string, unknown>
@@ -995,15 +1145,46 @@ export class Receiver {
 			)
 			if (keys.length) this.d.onAppStateKeys(keys)
 		}
-		const pdo =
-			raw.protocolMessage?.peerDataOperationRequestResponseMessage?.peerDataOperationResult
-		if (pdo?.length && this.d.onResentMessage) {
+		const lidPayload = raw.protocolMessage?.lidMigrationMappingSyncMessage?.encodedMappingPayload
+		if (lidPayload?.length) this.#applyLidMigrationMapping(node, author, lidPayload)
+		const pdoMsg = raw.protocolMessage?.peerDataOperationRequestResponseMessage
+		const pdo = pdoMsg?.peerDataOperationResult
+		// Answers are routed by the request type they echo; an answer without one reaches every handler.
+		const pdoType = pdoMsg?.peerDataOperationRequestType
+		if (
+			pdo?.length &&
+			this.d.onResentMessage &&
+			(pdoType === undefined || pdoType === PDO_PLACEHOLDER_MESSAGE_RESEND)
+		) {
 			if (!this.#isOwnPeer(node, author)) {
 				this.d.logger.event('resend.rejected', { author })
 			} else {
 				for (const r of pdo) {
 					const bytes = r.placeholderMessageResendResponse?.webMessageInfoBytes
 					if (bytes) this.d.onResentMessage(new Uint8Array(bytes))
+				}
+			}
+		}
+		if (
+			pdo?.length &&
+			this.d.onFullHistorySyncResponse &&
+			(pdoType === undefined || pdoType === PDO_FULL_HISTORY_SYNC_ON_DEMAND)
+		) {
+			const answers = pdo.filter((r) => r.fullHistorySyncOnDemandRequestResponse)
+			// Only the primary phone (device 0) holds the history, so a linked device of ours must not answer for it.
+			if (answers.length && (!this.#isOwnPeer(node, author) || jidDecode(author).device !== 0)) {
+				this.d.logger.event('full-history.rejected', { author })
+			} else {
+				for (const r of answers) {
+					const a = r.fullHistorySyncOnDemandRequestResponse!
+					const code = a.responseCode
+					this.d.onFullHistorySyncResponse({
+						...(a.requestMetadata?.requestId && { requestId: a.requestMetadata.requestId }),
+						...(pdoMsg?.stanzaId && { stanzaId: pdoMsg.stanzaId }),
+						...(code !== undefined && {
+							responseCode: FULL_HISTORY_RESPONSE_CODES[code] ?? 'UNKNOWN',
+						}),
+					})
 				}
 			}
 		}

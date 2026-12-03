@@ -26,7 +26,7 @@
 		"build:wasm": "wasm-pack build rust/wasm-bridge --target web --out-dir ../../src/wasm",
 		"build": "npm run build:wasm-all && npm run build:js",
 		"typecheck": "tsc --noEmit",
-		"lint": "tsc --noEmit && eslint src tests",
+		"lint": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit && eslint src tests",
 		"format": "prettier --write src tests",
 		"test": "vitest run",
 		"prepack": "npm run build",

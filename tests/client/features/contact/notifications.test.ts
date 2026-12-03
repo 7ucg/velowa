@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest'
 import type { BinaryNode } from '../../../../src/codec/index.js'
 import {
 	parseBlocklistNotification,
+	parseBusinessNotification,
 	parseContactsNotification,
+	parseDevicesNotification,
 	parseDisappearingModeNotification,
 	parsePictureNotification,
 	parseStatusNotification,
@@ -158,5 +160,76 @@ describe('parseBlocklistNotification', () => {
 				node('blocklist', {}, [node('item', { jid: 'not a jid', action: 'block' })]),
 			),
 		).toEqual({ changes: [] })
+	})
+})
+
+describe('parseDevicesNotification', () => {
+	// The <devices> child of an account_sync push.
+	it('parses our own device list from an account_sync devices child', () => {
+		expect(
+			parseDevicesNotification(
+				node('notification', { from: '111111111111@lid', type: 'account_sync', t: '1700000000' }, [
+					node('devices', { dhash: '2:fakehash' }, [
+						node('device', { jid: '111111111111@lid' }),
+						node('device', { jid: '111111111111:37@lid', 'key-index': '5' }),
+						node('device', { jid: '111111111111:41@lid', 'key-index': '9' }),
+					]),
+				]),
+			),
+		).toEqual({
+			jid: '111111111111@lid',
+			dhash: '2:fakehash',
+			devices: [
+				{ jid: '111111111111@lid' },
+				{ jid: '111111111111:37@lid', keyIndex: 5 },
+				{ jid: '111111111111:41@lid', keyIndex: 9 },
+			],
+			timestamp: 1700000000,
+		})
+	})
+
+	it('accepts a bare <devices> node and drops malformed device jids', () => {
+		expect(
+			parseDevicesNotification(
+				node('devices', { dhash: 'h1' }, [
+					node('device', { jid: 'x@lid' }),
+					node('device', {}),
+					node('device', { jid: 'not a jid' }),
+				]),
+			),
+		).toEqual({ jid: 'x@lid', dhash: 'h1', devices: [{ jid: 'x@lid' }] })
+	})
+
+	it('returns undefined when there is no devices node', () => {
+		expect(parseDevicesNotification(node('notification', { type: 'account_sync' }))).toBeUndefined()
+	})
+})
+
+describe('parseBusinessNotification', () => {
+	// The <verified_name> child of a business push.
+	it('parses a business verified_name change', () => {
+		expect(
+			parseBusinessNotification(
+				node('notification', { from: '222222222222@lid', type: 'business', t: '1700000100' }, [
+					node('verified_name', {
+						verified_level: 'unknown',
+						serial: '1555550100',
+						jid: '222222222222@lid',
+						v: '1',
+					}),
+				]),
+			),
+		).toEqual({
+			jid: '222222222222@lid',
+			verifiedLevel: 'unknown',
+			serial: '1555550100',
+			timestamp: 1700000100,
+		})
+	})
+
+	it('falls back to the notification from when the child has no jid', () => {
+		expect(
+			parseBusinessNotification(node('notification', { from: 'b@lid', type: 'business' })),
+		).toEqual({ jid: 'b@lid' })
 	})
 })

@@ -235,3 +235,44 @@ export async function loadHistory(
 			chunk.chunkOrder === undefined && { chunkOrder: n.chunkOrder }),
 	}
 }
+
+/** Window and id options of `Client.requestFullHistorySync`. */
+export interface FullHistorySyncOptions {
+	/** Only history from this time on (unix seconds). */
+	fromTimestamp?: number
+	/** Only this many days of history. */
+	durationDays?: number
+	/** Your own request id (also used as the peer stanza id); generated when omitted. */
+	requestId?: string
+}
+
+/**
+ * Body of a `FULL_HISTORY_SYNC_ON_DEMAND` peer-data request. The request id doubles as the stanza id, so the
+ * phone's answer (which echoes the id in its metadata) can be matched. The window is left out entirely unless a
+ * bound is set: the phone treats an absent window as "your usual full sync", and a zero is no bound at all.
+ */
+export function fullHistorySyncRequest(
+	id: string,
+	historySyncConfig: Record<string, unknown>,
+	opts: Pick<FullHistorySyncOptions, 'fromTimestamp' | 'durationDays'> = {},
+): Record<string, unknown> {
+	const { fromTimestamp = 0, durationDays = 0 } = opts
+	for (const [name, v] of [
+		['fromTimestamp', fromTimestamp],
+		['durationDays', durationDays],
+	] as const)
+		if (!Number.isSafeInteger(v) || v < 0) throw new Error(`${name} must be a non-negative integer`)
+	return {
+		peerDataOperationRequestType: 'FULL_HISTORY_SYNC_ON_DEMAND',
+		fullHistorySyncOnDemandRequest: {
+			requestMetadata: { requestId: id },
+			historySyncConfig,
+			...((fromTimestamp > 0 || durationDays > 0) && {
+				fullHistorySyncOnDemandConfig: {
+					...(fromTimestamp > 0 && { historyFromTimestamp: fromTimestamp }),
+					...(durationDays > 0 && { historyDurationDays: durationDays }),
+				},
+			}),
+		},
+	}
+}

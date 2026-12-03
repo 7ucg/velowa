@@ -26,6 +26,25 @@ export class LidMap {
 
 	/** Remember that these two JIDs (any device) are the same account. Returns true when it was new. */
 	set(a: string, b: string): boolean {
+		if (!this.#learn(a, b)) return false
+		this.#save()
+		return true
+	}
+
+	/**
+	 * Learn many pairs at once and persist once. The primary pushes one pair per contact, and the map file is
+	 * rewritten whole, so saving per pair would make a push of n contacts cost O(n^2) blocking disk I/O.
+	 * Returns how many pairs were new.
+	 */
+	setMany(pairs: Iterable<readonly [string, string]>): number {
+		let learned = 0
+		for (const [a, b] of pairs) if (this.#learn(a, b)) learned++
+		if (learned) this.#save()
+		return learned
+	}
+
+	/** Update the in-memory maps only; the caller saves. */
+	#learn(a: string, b: string): boolean {
 		let pn: string
 		let lid: string
 		try {
@@ -40,7 +59,6 @@ export class LidMap {
 		if (!pn || !lid || this.#pnToLid.get(pn) === lid) return false
 		this.#pnToLid.set(pn, lid)
 		this.#lidToPn.set(lid, pn)
-		this.#save()
 		return true
 	}
 

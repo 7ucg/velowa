@@ -99,7 +99,7 @@ describe('Signal 1:1 sessions', () => {
 		await alice.cipher.processPreKeyBundle('bob', 1, bob.bundle)
 		const m = await alice.cipher.encrypt('bob', 1, enc.encode('x'))
 		const bad = m.ciphertext.slice()
-		bad[bad.length - 1] ^= 1
+		bad[bad.length - 1] = bad[bad.length - 1]! ^ 1
 		await expect(bob.cipher.decrypt('alice', 1, m.type, bad)).rejects.toThrow()
 	})
 })

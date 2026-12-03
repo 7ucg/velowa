@@ -22,6 +22,7 @@ const groupNode: BinaryNode = {
 		{ tag: 'locked', attrs: {} },
 		{ tag: 'ephemeral', attrs: { expiration: '604800' } },
 		{ tag: 'member_add_mode', attrs: {}, content: 'all_member_add' },
+		{ tag: 'group_history', attrs: {} },
 		{
 			tag: 'participant',
 			attrs: { jid: '1@lid', type: 'superadmin', phone_number: '49150@s.whatsapp.net' },
@@ -41,6 +42,7 @@ describe('parseGroup', () => {
 			descId: 'D1',
 			restrict: true,
 			announce: false,
+			historyEnabled: true,
 			memberAddAll: true,
 			ephemeralDuration: 604800,
 			addressingMode: 'lid',
@@ -52,6 +54,26 @@ describe('parseGroup', () => {
 			{ id: '49151@s.whatsapp.net', lid: '2@lid', admin: null },
 			{ id: '3@lid', admin: 'admin' },
 		])
+	})
+
+	it('reads who may share the group history, and leaves it out when not announced', () => {
+		expect(parseGroup(groupNode).shareHistoryMode).toBeUndefined()
+		const withMode: BinaryNode = {
+			...groupNode,
+			content: [
+				...(groupNode.content as BinaryNode[]),
+				{ tag: 'member_share_group_history_mode', attrs: {}, content: 'admin_share' },
+			],
+		}
+		expect(parseGroup(withMode).shareHistoryMode).toBe('admin_share')
+	})
+
+	it('reads history-visibility off when the group carries no `group_history` child', () => {
+		const withoutHistory: BinaryNode = {
+			...groupNode,
+			content: (groupNode.content as BinaryNode[]).filter((c) => c.tag !== 'group_history'),
+		}
+		expect(parseGroup(withoutHistory).historyEnabled).toBe(false)
 	})
 
 	it('throws without a group node', () => {
@@ -80,10 +102,32 @@ describe('Groups requests', () => {
 		expect(create.tag).toBe('create')
 		expect(create.attrs['subject']).toBe('Neu')
 		expect(create.attrs['key']).toMatch(/^3EB0/)
-		expect(content(create).map((p) => p.attrs['jid'])).toEqual([
-			'a@s.whatsapp.net',
-			'b@s.whatsapp.net',
-		])
+		expect(
+			content(create)
+				.filter((p) => p.tag === 'participant')
+				.map((p) => p.attrs['jid']),
+		).toEqual(['a@s.whatsapp.net', 'b@s.whatsapp.net'])
+		// The app always states who may share the group's history with a later joiner, as the last child
+		// of the create stanza. Without it the group is created with whatever the server picks.
+		const mode = content(create).at(-1)!
+		expect(mode.tag).toBe('member_share_group_history_mode')
+		expect(mode.content).toBe('all_member_share')
+	})
+
+	it('creates a group that only admins may share the history of', async () => {
+		const { groups, sent } = harness({ tag: 'iq', attrs: {}, content: [groupNode] })
+		await groups.create(
+			'Neu',
+			['a@s.whatsapp.net'],
+			'4915600000000:1@s.whatsapp.net',
+			'admin_share',
+		)
+		const create = content(sent[0]!)[0]!
+		expect(content(create).at(-1)).toEqual({
+			tag: 'member_share_group_history_mode',
+			attrs: {},
+			content: 'admin_share',
+		})
 	})
 
 	it('updates participants and reports per-member status', async () => {

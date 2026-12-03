@@ -73,17 +73,25 @@ function basePayload(config: ClientConfig) {
 	}
 }
 
+/**
+ * The `HistorySyncConfig` this device announces at pairing. An on-demand full-history request must carry the
+ * very same capabilities, so both read it from here.
+ */
+export function historySyncConfigOf(config: Pick<ClientConfig, 'historySync'>) {
+	return {
+		fullSyncDaysLimit: 30,
+		storageQuotaMb: 10240,
+		...historySyncFlags(config.historySync),
+	}
+}
+
 /** ClientPayload for a device that has not been paired yet (shows the QR flow). */
 export function registrationPayload(creds: AuthCreds, config: ClientConfig): Uint8Array {
 	const deviceProps = encode('DeviceProps', {
 		os: config.browser[0],
 		platformType: config.platformType ?? 'DESKTOP',
 		requireFullSync: false,
-		historySyncConfig: {
-			fullSyncDaysLimit: 30,
-			storageQuotaMb: 10240,
-			...historySyncFlags(config.historySync),
-		},
+		historySyncConfig: historySyncConfigOf(config),
 
 		version: { primary: 10, secondary: 15, tertiary: 7 },
 	})

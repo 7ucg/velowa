@@ -3,7 +3,7 @@ import type { BinaryNode } from '../../../codec/index.js'
 import { generateMessageId } from '../../sender.js'
 import { Groups, parseGroup } from '../group/groups.js'
 import type { MexFn } from '../mex.js'
-import type { GroupMetadata, RequestFn } from '../group/groups.js'
+import type { GroupMetadata, GroupShareHistoryMode, RequestFn } from '../group/groups.js'
 
 const kids = (n: BinaryNode | undefined, tag?: string): BinaryNode[] =>
 	n && Array.isArray(n.content) ? n.content.filter((c) => tag === undefined || c.tag === tag) : []
@@ -154,11 +154,16 @@ export class Communities {
 		return parseGroup(res)
 	}
 
-	/** Create a new group inside a community. */
+	/**
+	 * Create a new group inside a community. A sub-group is an ordinary group as far as creation goes, so
+	 * it carries the same `member_share_group_history_mode` as `Groups.create`. The community itself
+	 * (`create` above) does not: that stanza is the parent, and the server rejects the child there.
+	 */
 	async createGroup(
 		subject: string,
 		participants: string[],
 		communityJid: string,
+		shareHistoryMode: GroupShareHistoryMode = 'all_member_share',
 	): Promise<GroupMetadata> {
 		const res = await this.#query('@g.us', 'set', [
 			{
@@ -166,6 +171,7 @@ export class Communities {
 				attrs: { subject, key: generateMessageId('0@s.whatsapp.net') },
 				content: [
 					...participants.map((jid) => ({ tag: 'participant', attrs: { jid } })),
+					{ tag: 'member_share_group_history_mode', attrs: {}, content: shareHistoryMode },
 					{ tag: 'linked_parent', attrs: { jid: communityJid } },
 				],
 			},

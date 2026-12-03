@@ -47,6 +47,68 @@ const FP_WRAPPERS = [
 	'editedMessage',
 ]
 
+/**
+ * The wrappers the *send* side looks through when it decides a stanza's `type` attribute. A subset of
+ * `FP_WRAPPERS` on purpose:
+ *
+ * - the group-status wrappers (`groupStatusMessage`, `groupStatusMessageV2`,
+ *   `groupStatusMentionMessage`) are left out because velowa deliberately posts a group status as
+ *   `type="text"` with no mediatype, and unwrapping them would retype every one of them as `media`;
+ * - `pollCreationOptionImageMessage` is left out because `messageType` classifies it explicitly;
+ * - `deviceSentMessage` is left out for the same reason it is absent from `FP_WRAPPERS`.
+ *
+ * Everything else is shared with the receive side, which is the point: a view-once or ephemeral image
+ * has to leave as `type="media"`, exactly as the receiving client reads it back.
+ */
+export const SEND_TYPE_WRAPPERS = [
+	'ephemeralMessage',
+	'viewOnceMessage',
+	'viewOnceMessageV2',
+	'viewOnceMessageV2Extension',
+	'documentWithCaptionMessage',
+	'groupMentionedMessage',
+	'spoilerMessage',
+	'lottieStickerMessage',
+	'audioStickerMessage',
+	'associatedChildMessage',
+	'questionMessage',
+	'botInvokeMessage',
+	'editedMessage',
+] as const
+
+/** `normalizeMessageContent` over `SEND_TYPE_WRAPPERS`: the send-side view of a wrapped message. */
+export function unwrapForSend(
+	content: Record<string, unknown> | undefined | null,
+): Record<string, unknown> | undefined {
+	let c = content ?? undefined
+	for (let depth = 0; c && depth < 5; depth++) {
+		const wrapper = SEND_TYPE_WRAPPERS.map(
+			(k) => c![k] as { message?: Record<string, unknown> } | undefined,
+		).find((w) => w?.message)
+		if (!wrapper) break
+		c = wrapper.message
+	}
+	return c
+}
+
+/**
+ * Whether an outgoing message is an event card ("creation") or an edit of one ("edit"), looking through the
+ * send-side wrappers. The stanza of either must say so three times over - `type="event"`, a
+ * `<meta event_type="creation|edit"/>` child and, for an edit, `edit="1"` - or the WhatsApp app silently
+ * ignores it. An edit travels as a `secretEncryptedMessage` of kind `EVENT_EDIT` (the enum's string name as
+ * the builder writes it, or its wire number 1 when it was decoded from bytes).
+ */
+export function eventKind(
+	content: Record<string, unknown> | undefined | null,
+): 'creation' | 'edit' | undefined {
+	const c = unwrapForSend(content)
+	if (!c) return undefined
+	if (c['eventMessage']) return 'creation'
+	const enc = c['secretEncryptedMessage'] as { secretEncType?: unknown } | undefined
+	if (enc && (enc.secretEncType === 'EVENT_EDIT' || enc.secretEncType === 1)) return 'edit'
+	return undefined
+}
+
 /** Look through the wrappers (ephemeral, view-once, edited, document with caption, ...) to the real content. */
 export function normalizeMessageContent(
 	content: Record<string, unknown> | undefined | null,

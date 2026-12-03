@@ -40,6 +40,8 @@ export type {
 } from './crypto/appstate.js'
 export { Client } from './client/client.js'
 export type { ClientOptions, ClientEvents, ConnectionUpdate } from './client/client.js'
+export type { FullHistorySyncResponse, FullHistorySyncResponseCode } from './client/receiver.js'
+export { ConnectionClosedError } from './client/receiver.js'
 export { ProtocolLogger } from './logging/protocol-logger.js'
 export type { ProtocolLoggerOptions } from './logging/protocol-logger.js'
 export {
@@ -88,7 +90,13 @@ export type {
 } from './client/features/message/buttons.js'
 export { richResponse, tokenizeCode } from './client/features/message/rich-response.js'
 export type { RichResponseOptions } from './client/features/message/rich-response.js'
-export { buildReport, REPORT_FLOWS, ReportStore } from './client/features/report/report.js'
+export {
+	ALL_REPORT_FLOWS,
+	buildReport,
+	REPORT_FLOW_SURFACES,
+	REPORT_FLOWS,
+	ReportStore,
+} from './client/features/report/report.js'
 export type { ReportOptions, ReportedMessage } from './client/features/report/report.js'
 export { splitAnnexB, writeWav } from './client/features/call/call-media.js'
 export { type LocalAudioOptions } from './client/features/call/local-audio.js'
@@ -144,8 +152,30 @@ export {
 	toStickerWebp,
 } from './client/features/message/sticker-convert.js'
 export type { StickerConvertOptions } from './client/features/message/sticker-convert.js'
+export { GroupHistoryRejectedError } from './client/features/group/group-history.js'
+export type {
+	GroupHistoryAssociated,
+	GroupHistoryEvent,
+	GroupHistoryMessage,
+	GroupHistoryMetadata,
+	GroupHistoryRejection,
+	GroupHistorySkipped,
+	GroupHistorySkipReason,
+} from './client/features/group/group-history.js'
 export { CHAT_THEME_IDS } from './client/features/chat/chat-theme.js'
 export type { ChatThemeId } from './client/features/chat/chat-theme.js'
+export { CHAT_LIST_TYPES } from './client/features/chat/chat-actions.js'
+export type {
+	ChatLabelChange,
+	ChatListType,
+	LabelEdit,
+} from './client/features/chat/chat-actions.js'
+export type {
+	ChatLabel,
+	ChatLabelMembership,
+	ChatLabelsSyncState,
+	ChatLabelsView,
+} from './client/features/chat/chat-labels.js'
 export type {
 	BotDirectory,
 	BotEntry,

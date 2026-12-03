@@ -253,7 +253,7 @@ describe('business', () => {
 	})
 
 	it('throws when the order query comes back without an order', async () => {
-		await expect(getOrder(async () => ({}), 'b@s.whatsapp.net', 'O1', 'tok')).rejects.toThrow(
+		await expect(getOrder(async <T>() => ({}) as T, 'b@s.whatsapp.net', 'O1', 'tok')).rejects.toThrow(
 			/no order/,
 		)
 	})

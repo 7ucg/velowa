@@ -46,20 +46,22 @@ import {
 	DEFAULT_CONFIG,
 	guestPayload,
 	handlePairSuccess,
+	historySyncConfigOf,
 	loginPayload,
 	qrString,
 	registrationPayload,
 } from './pairing.js'
 import type { ClientConfig } from './pairing.js'
 import { checkDeviceConfig } from './device-profile.js'
-import { Receiver } from './receiver.js'
-import type { DecodedMessage } from './receiver.js'
+import { ConnectionClosedError, Receiver } from './receiver.js'
+import type { DecodedMessage, FullHistorySyncResponse } from './receiver.js'
 import { AntiBan } from './antiban.js'
 import type { AntiBanConfig } from './antiban.js'
 import { Sender, generateMessageId } from './sender.js'
 import type { AdminSplitSendOptions, SendOptions } from './sender.js'
 import { AppStateSync, interpret } from './features/chat/appstate-sync.js'
 import type { ChatThemeId } from './features/chat/chat-theme.js'
+import type { ChatLabelsView } from './features/chat/chat-labels.js'
 import * as act from './features/chat/chat-actions.js'
 import type { RangeMessage } from './features/chat/chat-actions.js'
 import type { AppStateEvent, ChatUpdate, ContactUpdate } from './features/chat/appstate-sync.js'
@@ -86,8 +88,8 @@ import {
 	parseGroupNotification,
 	setGroupProperty,
 } from './features/group/groups.js'
-import { loadHistory } from './features/chat/history.js'
-import type { HistoryChunk } from './features/chat/history.js'
+import { fullHistorySyncRequest, loadHistory } from './features/chat/history.js'
+import type { FullHistorySyncOptions, HistoryChunk } from './features/chat/history.js'
 import { mexFor, type MexFn } from './features/mex.js'
 import { fetchLinkPreview, linkPreviewMessage } from './features/message/link-preview.js'
 import {
@@ -99,7 +101,9 @@ import type { ChannelStatusEvent, NewsletterLiveUpdate } from './features/channe
 import { Usernames } from './features/contact/username.js'
 import {
 	parseBlocklistNotification,
+	parseBusinessNotification,
 	parseContactsNotification,
+	parseDevicesNotification,
 	parseDisappearingModeNotification,
 	parsePictureNotification,
 	parseStatusNotification,
@@ -108,7 +112,9 @@ import { parseOfflineCompleted, parseOfflinePreview } from './features/account/o
 import type {
 	AboutUpdate,
 	BlocklistChange,
+	BusinessVerifiedName,
 	ContactChange,
+	DeviceListUpdate,
 	DisappearingModeChanged,
 	PictureUpdate,
 } from './features/contact/notifications.js'
@@ -156,9 +162,12 @@ import { Business } from './features/business/manage.js'
 import { Events, WwwClient } from './features/event/events.js'
 import { Privacy } from './features/contact/privacy.js'
 import type { GroupNotification } from './features/group/groups.js'
+import { loadGroupHistory, GroupHistoryRejectedError } from './features/group/group-history.js'
+import type { GroupHistoryEvent } from './features/group/group-history.js'
 import * as media from './features/message/media.js'
 import type { MediaOptions, MediaType } from './features/message/media.js'
 import * as msg from './features/message/messages.js'
+import { findUrl } from './features/message/link-preview.js'
 import { MediaSession } from './features/call/call-media.js'
 import {
 	GroupSession,
@@ -194,6 +203,48 @@ function signatureOf(m: Record<string, unknown>): string {
 	const b = (body ?? {}) as Record<string, unknown>
 	const text = b['text'] ?? b['caption'] ?? b['name']
 	return `${field}:${typeof text === 'string' ? text : ''}`
+}
+
+/**
+ * Wrap a plain string as a real client would for `simulateIncomingMessage`, with the fields the wire proto
+ * (waproto `Message`) carries on a genuine receive:
+ *  - a line with a link becomes an `extendedTextMessage` with `matchedText` (the url) and `previewType`,
+ *    the shape a real send with a link uses; a plain line stays a bare `conversation`.
+ *  - both carry a `messageContextInfo` with `deviceListMetadata` (the `DeviceListMetadata` fields: key
+ *    hashes + timestamps) and a `messageSecret`, exactly as a real received envelope does.
+ * The hashes/secret are random base64 - a fabricated message has no real key state, nothing here is ever
+ * decrypted or re-encrypted, and base64 is how a decoded `bytes` field reads once stored.
+ */
+function simulatedTextContent(text: string): Record<string, unknown> {
+	const now = Math.floor(Date.now() / 1000)
+	const messageContextInfo = {
+		deviceListMetadata: {
+			senderKeyHash: randomBytes(8).toString('base64'),
+			senderTimestamp: String(now),
+			recipientKeyHash: randomBytes(8).toString('base64'),
+			recipientTimestamp: String(now),
+		},
+		deviceListMetadataVersion: 2,
+		messageSecret: randomBytes(32).toString('base64'),
+	}
+	const url = findUrl(text)
+	return url
+		? { extendedTextMessage: { text, matchedText: url, previewType: 'NONE' }, messageContextInfo }
+		: { conversation: text, messageContextInfo }
+}
+
+/**
+ * The two `<receipt>` stanzas `simulateIncomingMessage` sends for its fabricated id: the delivery receipt a
+ * real arrival sends first (no `type`, the double tick), then the read receipt (`type="read"` + `t`, blue
+ * ticks). Pulled out of the method so the exact wire shape is testable without a live connection.
+ * @internal
+ */
+export function simulatedReceipts(from: string, id: string, nowSeconds: number): BinaryNode[] {
+	const key: MessageKey = { remoteJid: from, id, fromMe: false }
+	return [
+		...msg.buildReceipts([key], undefined, nowSeconds),
+		...msg.buildReceipts([key], 'read', nowSeconds),
+	]
 }
 
 export interface ClientOptions {
@@ -288,6 +339,11 @@ export type ClientEvents = {
 	'chat.update': ChatUpdate
 	/** A contact's saved name changed. */
 	'contact.update': ContactUpdate
+	/**
+	 * The custom chat labels or their chat memberships changed (edited on another device or by us, or rebuilt
+	 * from a snapshot). Carries the whole read model, as `getChatLabels()` would return it.
+	 */
+	'labels.update': ChatLabelsView
 	/** Delivery / read / played receipts for messages we sent. */
 	receipt: ReceiptEvent
 	/** Online/offline and typing indicators (after `subscribePresence`, or in open chats). */
@@ -300,7 +356,11 @@ export type ClientEvents = {
 	history: HistoryChunk
 	/** A message could not be decrypted and the sender's retries ran out (before any automatic request to the phone). */
 	'message.undecryptable': { key: MessageKey }
-	/** A message with no content for this device, e.g. a view-once photo (only the phone can open those). */
+	/**
+	 * A message with no content for this device, e.g. a view-once photo (only the phone can open those), or a
+	 * Meta AI reply that cannot be opened (`reason: 'bot'`: the secret of the message it answers is unknown here,
+	 * e.g. after a restart, or authentication failed). The bot case fires once per stanza and cannot be asked for again.
+	 */
 	'message.unavailable': {
 		key: MessageKey
 		reason: string
@@ -310,6 +370,17 @@ export type ClientEvents = {
 	}
 	/** A message the phone sent again after `requestPlaceholderResend` (the key, the content and the time). */
 	'message.resent': { key: MessageKey; message: Record<string, unknown>; timestamp?: number }
+	/**
+	 * The phone answered `requestFullHistorySync`: `responseCode` says whether it will share (`REQUEST_SUCCESS`)
+	 * or why not. The history itself follows as ordinary `history` chunks.
+	 */
+	'history.full-sync-response': FullHistorySyncResponse
+	/**
+	 * A group member shared the group's recent history with us (a `messageHistoryBundle`, sent after we were added).
+	 * Downloaded, decrypted and checked (sender is a member allowed to share, group and ids match, limits); entries that
+	 * failed a check are listed in `skipped`. Nothing is stored for you. A bundle that is refused as a whole only logs.
+	 */
+	'history.group': GroupHistoryEvent
 	/** A group changed (members, subject, settings). */
 	'group.update': GroupNotification
 	/** Any server notification, parsed or not (account_sync, devices, picture, ...). */
@@ -333,6 +404,12 @@ export type ClientEvents = {
 	/** Our own blocklist changed from another linked device or a server-side migration - the only way
 	 * such a change is ever pushed live (a direct fetch only sees the current list, not a change). */
 	'contact.blocklist': BlocklistChange
+	/** A device was linked to or removed from an account: our own (the `<devices>` of `account_sync`) or a
+	 * contact's (a top-level `devices` notification). The live signal behind a companion being added or
+	 * logged out. */
+	'devices.update': DeviceListUpdate
+	/** A business contact's verified name changed (name, trust level, or certificate serial). */
+	'contact.business': BusinessVerifiedName
 	/** Right after connecting, how much the server is about to redeliver while we were offline. */
 	'offline.preview': {
 		total: number
@@ -588,19 +665,54 @@ export class Client {
 	 * side - a genuinely received message already reads as `fromMe: false` by default (see `serialize()`),
 	 * so building and emitting a normal-looking incoming message is the entire trick.
 	 *
+	 * It always tells the server the message arrived and was read, so the fake is indistinguishable from a
+	 * real receive on the wire: the delivery receipt a real arrival sends (double tick) and then the read
+	 * receipt (blue ticks / `t`). These are real `<receipt>`s to `from` for the fabricated id - they only
+	 * mean anything against a target whose message id this really is (your own test account, a device you
+	 * control); a peer that never sent this id ignores them. Fired detached, so the method stays synchronous.
+	 *
+	 * A string is wrapped the way a real client would: a plain line becomes a bare `conversation`, but a
+	 * line that contains a link becomes an `extendedTextMessage` (the shape a real send with a link uses).
+	 * Either way it carries a `messageContextInfo` with `deviceListMetadata`, so the stored/emitted proto
+	 * matches a genuine receive rather than a bare `{ conversation }`. The id is in the incoming-message
+	 * format (random uppercase hex), not our own `3EB0…` send id, and `pushName` sets the sender's display
+	 * name. Pass a full content object to bypass all of this.
+	 *
 	 * Not for groups, same restriction the original mod enforces: a fabricated `participant` can collide
 	 * with real membership-list validation if this ever gets mixed into real group state.
 	 */
-	simulateIncomingMessage(from: string, content: string | Record<string, unknown>): DecodedMessage {
+	simulateIncomingMessage(
+		from: string,
+		content: string | Record<string, unknown>,
+		opts: { pushName?: string } = {},
+	): DecodedMessage {
 		if (isJidGroup(from)) throw new Error('simulateIncomingMessage: not for groups')
 		const decoded: DecodedMessage = {
-			id: generateMessageId(this.#creds.me?.id ?? from),
+			// Real incoming ids are uppercase hex (the mobile app's `AC…`/`A5…` family), not the `3EB0…`
+			// shape `generateMessageId` makes for our own sends - using that would mark the fake as self-sent.
+			id: randomBytes(16).toString('hex').toUpperCase(),
 			from,
-			message: typeof content === 'string' ? { conversation: content } : content,
+			message: typeof content === 'string' ? simulatedTextContent(content) : content,
 			timestamp: Math.floor(Date.now() / 1000),
+			...(opts.pushName && { pushName: opts.pushName }),
 		}
 		this.#events.emit('message', decoded)
+		// Mandatory: a real receive acks delivery and a read marks it read; mirror both so the fake behaves
+		// identically on the wire (see `simulatedReceipts`).
+		void this.sendSimulatedReceipts(from, decoded.id).catch((e) =>
+			this.logger.event('simulate.receipt-failed', e),
+		)
 		return decoded
+	}
+
+	/**
+	 * Send the delivery then the read receipt for a fabricated incoming message. Its own method so a test can
+	 * observe which id the simulation addresses without a live connection.
+	 * @internal
+	 */
+	async sendSimulatedReceipts(from: string, id: string): Promise<void> {
+		const { receiver } = await this.#live()
+		for (const n of simulatedReceipts(from, id, Math.floor(Date.now() / 1000))) receiver.sendNode(n)
 	}
 
 	/** React to a message with an emoji (empty string removes the reaction). */
@@ -1025,6 +1137,32 @@ export class Client {
 			return media.downloadMedia(again.ref, again.type, undefined, extraHosts)
 		}
 	}
+	/**
+	 * Download, decrypt and validate the group history a member shared with us (`message.messageHistoryBundle` of
+	 * a received message, normally handled for you and delivered as `history.group`). Rejects with a
+	 * `GroupHistoryRejectedError` (`reason` says why) for a bundle that is not for us, not from a member allowed to
+	 * share, or malformed; entries that fail a per-message check are left out and listed in `skipped`.
+	 */
+	async readGroupHistory(
+		m: Pick<DecodedMessage, 'id' | 'from' | 'participant' | 'timestamp' | 'message'>,
+	): Promise<GroupHistoryEvent> {
+		const me = this.#creds.me
+		return loadGroupHistory(
+			{
+				message: m.message,
+				group: m.from,
+				sender: m.participant ?? '',
+				bundleId: m.id,
+				...(m.timestamp !== undefined && { timestamp: m.timestamp }),
+				me: [me?.id, me?.lid].filter((x): x is string => !!x),
+			},
+			{
+				group: (jid) => this.groups.metadata(jid),
+				download: (ref, type) =>
+					media.downloadMedia(ref, type, undefined, this.#options.additionalMediaHosts ?? []),
+			},
+		)
+	}
 	/** Download a message's own thumbnail (a link preview's picture, or a media message's small preview) -
 	 * independent of, and usually much smaller than, its main attachment. Most link-preview thumbnails are
 	 * unencrypted. */
@@ -1069,6 +1207,8 @@ export class Client {
 		if (!key.fromMe) throw new Error('can only delete media from a message we sent ourselves')
 		const m = media.mediaOf(message)
 		if (!m) throw new Error('message carries no deletable media')
+		if (!media.isUploadableMedia(m.type))
+			throw new Error('only media we uploaded ourselves can be deleted')
 		if (!m.ref.directPath || !m.ref.fileEncSha256)
 			throw new Error(
 				'media has no directPath/fileEncSha256 to delete by (a channel post strips both)',
@@ -1081,14 +1221,17 @@ export class Client {
 		)
 	}
 
-	async #peerDataOperation(request: Record<string, unknown>): Promise<string> {
+	async #peerDataOperation(request: Record<string, unknown>, id?: string): Promise<string> {
 		const { sender } = await this.#live()
-		return sender.sendPeerMessage({
-			protocolMessage: {
-				type: 'PEER_DATA_OPERATION_REQUEST_MESSAGE',
-				peerDataOperationRequestMessage: request,
+		return sender.sendPeerMessage(
+			{
+				protocolMessage: {
+					type: 'PEER_DATA_OPERATION_REQUEST_MESSAGE',
+					peerDataOperationRequestMessage: request,
+				},
 			},
-		})
+			id,
+		)
 	}
 
 	/**
@@ -1162,7 +1305,8 @@ export class Client {
 	 * Edit an event card's details. `key` is the card's key and `creator` who sent it (the card must have been
 	 * received here, because its secret is needed). The delivery stanza for this needs `type="event"`, `edit="1"`
 	 * and a `<meta event_type="edit"/>` child - omitting any of them is accepted by the server but the WhatsApp
-	 * app silently ignores the edit, so this builds that shape rather than leaving it to the caller.
+	 * app silently ignores the edit. The sender derives all three from the `EVENT_EDIT` envelope itself, on the
+	 * first send and on a retry resend alike.
 	 */
 	async editEvent(key: MessageKey, creator: string, o: EventOptions): Promise<string> {
 		const { sender, receiver } = await this.#live()
@@ -1183,10 +1327,6 @@ export class Client {
 				),
 				secret,
 			}),
-			{
-				stanzaAttrs: { type: 'event', edit: '1' },
-				extraNodes: [{ tag: 'meta', attrs: { event_type: 'edit' } }],
-			},
 		)
 	}
 
@@ -1264,6 +1404,26 @@ export class Client {
 		})
 
 	/**
+	 * Ask the phone for a full history sync (as after linking), optionally bounded to a time window:
+	 * `fromTimestamp` (unix seconds) and/or `durationDays`; leave both out (or 0) to let the phone decide.
+	 * Resolves with the request id, which the phone's answer echoes in `history.full-sync-response`
+	 * (`responseCode`); pass your own `requestId` to know it before sending, as the answer can beat this
+	 * promise. The history itself arrives as ordinary `history` chunks if the phone agrees.
+	 */
+	async requestFullHistorySync(opts: FullHistorySyncOptions = {}): Promise<string> {
+		const { requestId } = opts
+		if (requestId !== undefined && !requestId) throw new Error('requestId must not be empty')
+		// Build (and so validate) before touching the connection, with a placeholder id for the check.
+		fullHistorySyncRequest(requestId ?? '', {}, opts)
+		const { meId } = await this.#live()
+		const id = requestId ?? generateMessageId(meId)
+		return this.#peerDataOperation(
+			fullHistorySyncRequest(id, historySyncConfigOf(this.#config), opts),
+			id,
+		)
+	}
+
+	/**
 	 * Ask the phone to send a message again that arrived undecryptable ("Waiting for this message").
 	 * The answer arrives as a `message.resent` event.
 	 */
@@ -1275,7 +1435,9 @@ export class Client {
 
 	/**
 	 * Ask the phone that sent a media message to upload it again (the file expired on WhatsApp's servers).
-	 * Returns the message with the new `directPath`, ready for `downloadMedia`.
+	 * Returns the message with the new `directPath`, ready for `downloadMedia`. Its media is marked as
+	 * re-uploaded, so the original `fileEncSha256` (which describes the expired upload) is no longer enforced;
+	 * the media-key MAC and `fileSha256` still are.
 	 */
 	async updateMediaMessage(
 		key: MessageKey,
@@ -1327,18 +1489,13 @@ export class Client {
 		const r = await answer
 		if (r.result !== 'SUCCESS' || !r.directPath)
 			throw new Error(`media re-upload failed on the phone (${r.result})`)
-		const field = Object.keys(message).find((k) => {
-			const v = message[k]
-			return typeof v === 'object' && v !== null && 'mediaKey' in v
-		})!
-		return {
-			...message,
-			[field]: {
-				...(message[field] as object),
-				directPath: r.directPath,
-				url: `https://${media.MEDIA_HOST}${r.directPath}`,
-			},
-		}
+		const fresh = media.markReuploaded(
+			message,
+			r.directPath,
+			`https://${media.MEDIA_HOST}${r.directPath}`,
+		)
+		if (!fresh) throw new Error('message carries no media')
+		return fresh
 	}
 
 	/** Mark messages as read (`read-self` keeps read receipts private). */
@@ -1496,6 +1653,17 @@ export class Client {
 		await this.#appState.push(p.collection, [act.toOutgoing(p)])
 	}
 
+	/** Several planned mutations of one collection in a single app-state patch. */
+	async #pushAll(ps: act.PlannedMutation[]): Promise<void> {
+		const first = ps[0]
+		if (!first) return
+		if (ps.some((p) => p.collection !== first.collection))
+			throw new Error('one app-state patch cannot span several collections')
+		await this.#live()
+		if (!this.#appState) throw new Error('not connected')
+		await this.#appState.push(first.collection, ps.map(act.toOutgoing))
+	}
+
 	/** Archive / unarchive a chat on all devices. */
 	archiveChat = (jid: string, archived = true, last?: RangeMessage[]) =>
 		this.#push(act.archive(jid, archived, last))
@@ -1538,9 +1706,36 @@ export class Client {
 		await this.#push(act.pushName(name))
 		this.setName(name)
 	}
-	addLabel = (l: Parameters<typeof act.addLabel>[0]) => this.#push(act.addLabel(l))
+	addLabel = (l: act.LabelEdit) => this.#push(act.addLabel(l))
+	/** Create a custom chat list (a filter pill in the chat list). `id` is the account-wide upsert key. */
+	customChatList = (id: string, name: string, extra?: Parameters<typeof act.customChatList>[2]) =>
+		this.#push(act.customChatList(id, name, extra))
 	labelChat = (jid: string, labelId: string, labeled = true) =>
 		this.#push(act.labelChat(jid, labelId, labeled))
+	/**
+	 * Tie several chats to labels (or take them off) in ONE app-state patch, instead of one patch per chat.
+	 * Two changes for the same chat and label are rejected before anything is sent. If the connection drops
+	 * mid-send the patch may or may not have reached the phone: read `getChatLabels()` back (after a
+	 * `resyncAppState(['regular'])`) before retrying.
+	 */
+	labelChats = async (changes: readonly act.ChatLabelChange[]): Promise<void> =>
+		this.#pushAll(act.labelChats(changes))
+	/**
+	 * The custom chat labels and which chats carry them, as last synced from the phone. Persisted next to the
+	 * app-state collection, so it survives restarts. Check `syncState` first: `uninitialized` means no
+	 * trustworthy copy exists yet (call `rebuildChatLabels()`), `partial` that a rebuild did not finish or the
+	 * collection failed its integrity check, `synced` that the lists are current. Needs a live connection,
+	 * like the other app-state calls.
+	 */
+	getChatLabels(): ChatLabelsView {
+		if (!this.#appState) throw new Error('not connected')
+		return this.#appState.labels()
+	}
+	/** Download the `regular` app-state collection from scratch and return the rebuilt chat labels. */
+	async rebuildChatLabels(): Promise<ChatLabelsView> {
+		await this.resyncAppState(['regular'], { fromScratch: true })
+		return this.getChatLabels()
+	}
 	labelMessage = (jid: string, labelId: string, messageId: string, labeled = true) =>
 		this.#push(act.labelMessage(jid, labelId, messageId, labeled))
 	/** Default disappearing-messages timer for a 1:1 chat, in seconds (0 = off). */
@@ -1758,6 +1953,13 @@ export class Client {
 	/** Group permission "Send message history" (members may send past messages to new members). */
 	setGroupShareHistory = (jid: string, mode: 'all_member_share' | 'admin_share') =>
 		setGroupProperty(this.mex, jid, 'member_share_group_history_mode', mode.toUpperCase())
+	/**
+	 * Whether a new/non-admin member of a group can see messages sent before they joined
+	 * (`group_history_toggle` app-state action; distinct from {@link setGroupShareHistory}, which says who
+	 * may send that history once this is on). Needs a live connection, like the other app-state calls.
+	 */
+	setGroupHistoryEnabled = (jid: string, enabled = true) =>
+		this.#push(act.groupHistoryToggle(jid, enabled))
 	/** Our "member tag" in a group (shown next to the name; empty string removes it). */
 	async setMemberLabel(groupJid: string, label: string): Promise<string> {
 		const { sender } = await this.#live()
@@ -3120,11 +3322,14 @@ export class Client {
 		kind: report.ReportKind,
 		jid: string,
 		o: report.ReportOptions,
-	): Promise<{ reportId?: string }> {
+	): Promise<{ reportId?: string; response: BinaryNode }> {
 		const { receiver } = await this.#live()
+		// The server's answer to the spam IQ: a `<iq type="result">` carrying `<report id>` on success. An
+		// error (548 report-token-validation-fail, 400, 403, 429, ...) rejects with an `IqError` instead, whose
+		// `.code` and `.node` the caller can inspect. `response` is the raw node so a host can log it verbatim.
 		const res = await receiver.request(report.buildReport(kind, jid, receiver.nextId(), o))
 		const id = report.reportId(res)
-		return id ? { reportId: id } : {}
+		return { ...(id && { reportId: id }), response: res }
 	}
 
 	/**
@@ -3139,7 +3344,7 @@ export class Client {
 			deleteChat?: boolean
 			withMessages?: boolean
 		} = {},
-	): Promise<{ reportId?: string; blocked: boolean }> {
+	): Promise<{ reportId?: string; blocked: boolean; response: BinaryNode }> {
 		const messages = o.messages ?? (o.withMessages === false ? [] : this.#reports.recent(jid, 5))
 		const sent = await this.#sendReport('user', jid, { ...o, messages })
 		if (o.block) await this.blockUser(jid, { entryPoint: o.flow ?? 'overflow_menu_block' })
@@ -3397,6 +3602,9 @@ export class Client {
 		this.#www.invalidate()
 		clearTimeout(this.#qrTimer)
 		clearTimeout(this.#keepAlive)
+		// Whatever is still waiting for the server can never be answered on this socket: reject it now with a
+		// typed error instead of leaving it to the request timeout.
+		this.#receiver?.failPending(new ConnectionClosedError())
 		this.#receiver = undefined
 		this.#sender = undefined
 		this.#appState = undefined
@@ -3810,6 +4018,29 @@ export class Client {
 					}),
 				})
 				this.#events.emit('message', m)
+				if (
+					m.from.endsWith('@g.us') &&
+					(m.message as Record<string, unknown>)['messageHistoryBundle']
+				)
+					void this.readGroupHistory(m)
+						.then((h) => {
+							this.logger.event('history.group', {
+								group: h.group,
+								messages: h.messages.length,
+								skipped: h.skipped.length,
+							})
+							this.#events.emit('history.group', h)
+						})
+						.catch((error) =>
+							this.logger.event(
+								error instanceof GroupHistoryRejectedError
+									? 'history.group.rejected'
+									: 'history.group.error',
+								error instanceof GroupHistoryRejectedError
+									? { reason: error.reason, group: m.from }
+									: error,
+							),
+						)
 			},
 			onHistory: (n) => {
 				void loadHistory(n)
@@ -3904,6 +4135,7 @@ export class Client {
 						...(w.messageTimestamp !== undefined && { timestamp: Number(w.messageTimestamp) }),
 					})
 			},
+			onFullHistorySyncResponse: (r) => this.#events.emit('history.full-sync-response', r),
 			onAppStateKeys: (keys) => {
 				this.#appState?.addKeys(keys)
 				void this.#appState?.sync()
@@ -3988,6 +4220,16 @@ export class Client {
 					const n = parseNewsletterLiveUpdate(node)
 					if (n) this.#events.emit('newsletter.live-update', n)
 				}
+				// A contact's device list changed (they linked / unlinked a device). Our own list arrives
+				// nested inside account_sync below, handled there.
+				if (type === 'devices') {
+					const d = parseDevicesNotification(node)
+					if (d) this.#events.emit('devices.update', d)
+				}
+				if (type === 'business') {
+					const b = parseBusinessNotification(node)
+					if (b) this.#events.emit('contact.business', b)
+				}
 				// Our own picture/privacy/blocklist changing from another linked device is only ever pushed
 				// nested inside `account_sync`, never as its own top-level notification type - this is only
 				// ever genuinely sent by the server about our own account, but check anyway rather than
@@ -4011,6 +4253,12 @@ export class Client {
 						(Array.isArray(node.content) ? node.content : []).map((c) => c.tag),
 					)
 					if (isOwn) {
+						// Our own linked devices, pushed whenever one is added or removed - the live signal behind
+						// a companion being linked or (as a `401` logout later proves) deregistered.
+						if (childTags.has('devices')) {
+							const d = parseDevicesNotification(node)
+							if (d) this.#events.emit('devices.update', d)
+						}
 						if (childTags.has('picture'))
 							this.#events.emit('self.picture', {
 								...(node.attrs['t'] && { timestamp: Number(node.attrs['t']) }),
@@ -4038,7 +4286,11 @@ export class Client {
 			request: (n) => receiver.request(n),
 			logger: this.logger,
 			onEvent: (e) => this.#onAppState(e),
+			onLabels: (view) => this.#events.emit('labels.update', view),
 			onMissingKeys: (ids) => {
+				// A key request belongs to the connection that noticed the gap: after a reconnect the new
+				// connection runs its own sync, so a late call from this one must not go out on it.
+				if (this.#receiver !== receiver) return
 				void this.#sender
 					?.sendPeerMessage({
 						protocolMessage: {

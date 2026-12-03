@@ -20,6 +20,15 @@ import type { ProtocolLogger } from '../../../logging/protocol-logger.js'
 import { encodeProto, protoType } from '../../proto.js'
 import { downloadMedia } from '../message/media.js'
 import type { MediaRef } from '../message/media.js'
+import {
+	applyLabelEvents,
+	buildChatLabelsView,
+	emptyProjection,
+	isLabelEvent,
+	parseStoredProjection,
+	serializeProjection,
+} from './chat-labels.js'
+import type { ChatLabelsView, LabelProjection } from './chat-labels.js'
 
 export const APP_STATE_COLLECTIONS = [
 	'critical_block',
@@ -33,6 +42,9 @@ export type CollectionName = (typeof APP_STATE_COLLECTIONS)[number]
 const MAX_ATTEMPTS = 3
 /** Upper bound on request rounds per `sync()` call: a server that keeps saying "more patches" cannot hold us forever. */
 const MAX_ROUNDS = 200
+
+/** The chat-label projection lives next to the `regular` collection state it was folded from. */
+const LABELS_FILE = 'regular.labels.json'
 
 const KNOWN: ReadonlySet<string> = new Set(APP_STATE_COLLECTIONS)
 /** Collection names come from the network and end up in file names: only the five real ones are allowed. */
@@ -58,6 +70,8 @@ export interface SyncDeps {
 	request(node: BinaryNode): Promise<BinaryNode>
 	logger: ProtocolLogger
 	onEvent(e: AppStateEvent): void
+	/** The chat-label read model changed (a label or membership edit, or a rebuild from a snapshot). */
+	onLabels?(view: ChatLabelsView): void
 	/** Keys the patches need but we do not have: ask the phone for them (it answers with an `appStateSyncKeyShare`). */
 	onMissingKeys?(keyIds: Uint8Array[]): void
 	/** Download hook (injectable for tests). */
@@ -77,6 +91,10 @@ export class AppStateSync {
 	readonly #macs = new Map<string, Map<string, string>>()
 	#latestKeyId: string | undefined
 	#running: Promise<void> = Promise.resolve()
+	/** Chat-label projection of the `regular` collection; `undefined` until loaded / when there is none. */
+	#labels: { version: number; complete: boolean; proj: LabelProjection } | undefined
+	#labelsLoaded = false
+	#labelsDirty = false
 
 	constructor(private readonly d: SyncDeps) {
 		mkdirSync(join(d.dir, 'keys'), { recursive: true, mode: 0o700 })
@@ -117,6 +135,7 @@ export class AppStateSync {
 			await this.#sync([collection])
 			const c = this.#collection(collection)
 			const macs = this.#macsOf(collection)
+			const baseVersion = c.version
 			const built = c.buildPatch(
 				new Uint8Array(Buffer.from(keyId, 'base64')),
 				keyData,
@@ -155,16 +174,26 @@ export class AppStateSync {
 			c.commitPending()
 			for (const m of built.addedMacs) macs.set(b64(m.indexMac), b64(m.valueMac))
 			for (const r of built.removedIndexMacs) macs.delete(b64(r))
+			const events = mutations.map((m) =>
+				toEvent(collection, {
+					index: JSON.parse(m.index) as string[],
+					operation: m.operation,
+					value: m.value,
+				}),
+			)
+			// Our own label edits are part of the collection now, so they belong in the projection too.
+			const labelsChanged =
+				collection === 'regular' &&
+				this.#foldLabels({
+					before: baseVersion,
+					after: c.version,
+					snapshot: false,
+					more: false,
+					events,
+				})
 			this.#persist(collection)
-			for (const m of mutations) {
-				this.d.onEvent(
-					toEvent(collection, {
-						index: JSON.parse(m.index) as string[],
-						operation: m.operation,
-						value: m.value,
-					}),
-				)
-			}
+			for (const e of events) this.d.onEvent(e)
+			if (labelsChanged) this.#notifyLabels()
 			this.d.logger.event('appstate.pushed', {
 				collection,
 				version: built.version,
@@ -182,6 +211,12 @@ export class AppStateSync {
 			assertKnown(name)
 			this.#collections.delete(name)
 			rmSync(join(this.d.dir, `${name}.state`), { force: true })
+			if (name === 'regular') {
+				rmSync(join(this.d.dir, LABELS_FILE), { force: true })
+				this.#labels = undefined
+				this.#labelsLoaded = true
+				this.#labelsDirty = false
+			}
 		}
 	}
 
@@ -191,6 +226,152 @@ export class AppStateSync {
 			.then(() => this.#sync(names))
 			.catch((e) => this.d.logger.event('appstate.sync-error', e))
 		return this.#running
+	}
+
+	/**
+	 * The custom chat labels and their chat memberships, folded from the `regular` collection and persisted
+	 * with it, so they can be read after a restart without re-downloading anything. Check `syncState`
+	 * before trusting the lists:
+	 * - `uninitialized`: no projection that matches the collection yet. A store written before this existed
+	 *   stays here across ordinary patches until a snapshot of `regular` has been applied
+	 *   (`reset(['regular'])` then `sync(['regular'])`).
+	 * - `partial`: a rebuild stopped before its last page, or the collection's integrity check is known to
+	 *   disagree (or could not be read).
+	 * - `synced`: the lists mirror the collection at that version.
+	 */
+	labels(): ChatLabelsView {
+		const c = this.#collection('regular')
+		const stored = this.#labelStore()
+		if (!stored || stored.version !== c.version)
+			return buildChatLabelsView(emptyProjection(), { state: 'uninitialized' })
+		const synced = stored.complete && this.#macMismatchFatal(c) === false
+		return buildChatLabelsView(stored.proj, {
+			state: synced ? 'synced' : 'partial',
+			version: stored.version,
+		})
+	}
+
+	#labelStore(): { version: number; complete: boolean; proj: LabelProjection } | undefined {
+		if (this.#labelsLoaded) return this.#labels
+		this.#labelsLoaded = true
+		const p = join(this.d.dir, LABELS_FILE)
+		try {
+			if (existsSync(p)) this.#labels = parseStoredProjection(JSON.parse(readFileSync(p, 'utf8')))
+		} catch {
+			this.#labels = undefined // unreadable: behave as if the file did not exist
+		}
+		return this.#labels
+	}
+
+	#writeLabels(): void {
+		if (!this.#labelsDirty) return
+		this.#labelsDirty = false
+		const s = this.#labels
+		if (!s) return
+		this.#write(
+			join(this.d.dir, LABELS_FILE),
+			JSON.stringify(serializeProjection(s.proj, s.version, s.complete)),
+		)
+	}
+
+	#notifyLabels(): void {
+		if (!this.d.onLabels) return
+		try {
+			this.d.onLabels(this.labels())
+		} catch (error) {
+			this.d.logger.event('appstate.labels-listener-failed', error)
+		}
+	}
+
+	/**
+	 * Once the aggregate hash of a collection disagrees with the peers' (a patch authenticated by its
+	 * patch MAC but failing the snapshot MAC), the collection's content is no longer provably the account's.
+	 * The wasm bridge has no getter for the flag; it is part of the serialized state, so read it from there.
+	 * `undefined` means it could not be determined, which callers must treat as "not fully trusted".
+	 */
+	#macMismatchFatal(c: AppStateCollection): boolean | undefined {
+		try {
+			const s = JSON.parse(Buffer.from(c.serializeState()).toString('utf8')) as {
+				mac_mismatch_fatal?: unknown
+			}
+			if (s.mac_mismatch_fatal === undefined) return false // field absent in states of older builds
+			return typeof s.mac_mismatch_fatal === 'boolean' ? s.mac_mismatch_fatal : undefined
+		} catch {
+			return undefined
+		}
+	}
+
+	/**
+	 * Fold what one answer (or our own pushed patch) changed into the label projection. Returns true when the
+	 * lists may have changed, so listeners are told.
+	 *
+	 * The projection is bound to a collection version and only ever extended from exactly that version, so a
+	 * gap (a store that predates the projection, an interrupted sync) leaves it stale instead of wrong:
+	 * `labels()` then reports `uninitialized` until a snapshot rebuilds it.
+	 */
+	#foldLabels(a: {
+		/** Collection version before the answer was applied. */
+		before: number
+		/** Collection version after it. */
+		after: number
+		/** The answer carried a snapshot (a rebuild from scratch). */
+		snapshot: boolean
+		/** The answer said more patches follow. */
+		more: boolean
+		events: readonly AppStateEvent[]
+		/** The `version` attribute of the answer, if any. */
+		answerVersion?: string | undefined
+	}): boolean {
+		const cur = this.#labelStore()
+		const labelEvents = a.events.some(isLabelEvent)
+		const set = (version: number, complete: boolean, proj: LabelProjection) => {
+			this.#labels = { version, complete, proj }
+			this.#labelsLoaded = true
+			this.#labelsDirty = true
+		}
+		if (a.snapshot) {
+			// A snapshot replaces everything, also when it holds no label at all (a confirmed empty projection).
+			// It is only complete once its last page is in: more pages follow while `more` is set.
+			const proj = emptyProjection()
+			applyLabelEvents(proj, a.events)
+			set(a.after, !a.more, proj)
+			return true
+		}
+		if (a.after === a.before) {
+			// Nothing was applied. An empty page that reports version 0 over an earlier non-zero version says
+			// nothing about our state: keep it.
+			if (a.before > 0 && a.answerVersion === '0') return false
+			if (cur && cur.version === a.before) {
+				if (!cur.complete && !a.more) {
+					cur.complete = true // the server confirms we are at the head
+					this.#labelsDirty = true
+					return true
+				}
+				return false
+			}
+			if (a.before === 0 && !a.more) {
+				// A never-synced collection with nothing in it is a confirmed empty baseline, not an unknown one.
+				set(0, true, emptyProjection())
+				return true
+			}
+			return false
+		}
+		if (cur && cur.version === a.before) {
+			applyLabelEvents(cur.proj, a.events)
+			const wasComplete = cur.complete
+			set(a.after, cur.complete || !a.more, cur.proj)
+			// The last page of a rebuild flips partial to synced even when it holds no label at all, and
+			// a listener waiting for `synced` must hear that.
+			return labelEvents || (!wasComplete && !a.more)
+		}
+		if (a.before === 0) {
+			// The first patch of a collection that never synced is its genesis: the whole content is in it.
+			const proj = emptyProjection()
+			applyLabelEvents(proj, a.events)
+			set(a.after, !a.more, proj)
+			return true
+		}
+		return false // a gap: stay stale
 	}
 
 	#collection(name: string): AppStateCollection {
@@ -223,6 +404,9 @@ export class AppStateSync {
 
 	#persist(name: string): void {
 		assertKnown(name)
+		// Projection first: a crash between the two writes leaves it ahead of the collection state, which
+		// reads as uninitialized (version mismatch) and never as lists that disagree with the state.
+		if (name === 'regular') this.#writeLabels()
 		this.#write(join(this.d.dir, `${name}.state`), this.#collection(name).serializeState())
 		this.#write(
 			join(this.d.dir, `${name}.macs.json`),
@@ -279,20 +463,15 @@ export class AppStateSync {
 				return
 			}
 			const nodes: BinaryNode[] = []
+			const snapshotAsked = new Set<string>()
 			for (const name of todo) {
 				const version = this.#collection(name).version
-				this.d.logger.event('appstate.sync', {
-					name,
-					version,
-					snapshot: forceSnapshot.has(name) || !version,
-				})
+				const wantSnapshot = forceSnapshot.delete(name) || !version
+				this.d.logger.event('appstate.sync', { name, version, snapshot: wantSnapshot })
+				if (wantSnapshot) snapshotAsked.add(name)
 				nodes.push({
 					tag: 'collection',
-					attrs: {
-						name,
-						version: String(version),
-						return_snapshot: String(forceSnapshot.delete(name) || !version),
-					},
+					attrs: { name, version: String(version), return_snapshot: String(wantSnapshot) },
 				})
 			}
 			const res = await this.d.request({
@@ -312,8 +491,14 @@ export class AppStateSync {
 					this.d.logger.event('appstate.unrequested-collection', { name: name.slice(0, 64) })
 					continue
 				}
+				// A repeated answer for the same collection must not be applied twice.
+				if (answered.has(name)) {
+					this.d.logger.event('appstate.duplicate-collection', { name })
+					continue
+				}
 				answered.add(name)
 				try {
+					if (snapshotAsked.has(name)) assertSnapshotAnswered(node)
 					const before = this.#collection(name).version
 					const more = await this.#applyCollection(name, node)
 					// "More patches" without any progress would loop forever.
@@ -341,6 +526,8 @@ export class AppStateSync {
 			Array.isArray(n.content) ? n.content.filter((x) => x.tag === tag) : []
 		const events: AppStateMutation[] = []
 		const download = this.d.download ?? downloadMedia
+		const before = c.version
+		let snapshotApplied = false
 
 		const snapshotNode = kids(node, 'snapshot')[0]
 		if (snapshotNode?.content instanceof Uint8Array) {
@@ -358,6 +545,7 @@ export class AppStateSync {
 			macs.clear()
 			for (const m of res.addedMacs) macs.set(b64(m.indexMac), b64(m.valueMac))
 			events.push(...res.mutations)
+			snapshotApplied = true
 			this.d.logger.event('appstate.snapshot-applied', {
 				name,
 				version: c.version,
@@ -385,9 +573,22 @@ export class AppStateSync {
 				mutations: res.mutations.length,
 			})
 		}
+		const more = node.attrs['has_more_patches'] === 'true'
+		const decoded = events.map((m) => toEvent(name, m))
+		const labelsChanged =
+			name === 'regular' &&
+			this.#foldLabels({
+				before,
+				after: c.version,
+				snapshot: snapshotApplied,
+				more,
+				events: decoded,
+				answerVersion: node.attrs['version'],
+			})
 		this.#persist(name)
-		for (const m of events) this.d.onEvent(toEvent(name, m))
-		return node.attrs['has_more_patches'] === 'true'
+		for (const e of decoded) this.d.onEvent(e)
+		if (labelsChanged) this.#notifyLabels()
+		return more
 	}
 
 	/**
@@ -425,6 +626,20 @@ export class AppStateSync {
 		delete full['externalMutations']
 		return encodeProto('SyncdPatch', full)
 	}
+}
+
+/**
+ * A snapshot request answered with a non-zero collection version but neither a snapshot nor patches is not
+ * "nothing changed": the server has state for us and did not send it. Treating it as done would leave the
+ * collection empty for good, so it is thrown as a retryable failure (the caller asks for a snapshot again).
+ * Version 0 (or none) is a genuinely empty collection.
+ */
+function assertSnapshotAnswered(node: BinaryNode): void {
+	const version = node.attrs['version']
+	if (!version || version === '0') return
+	const kids = Array.isArray(node.content) ? node.content : []
+	if (kids.some((k) => k.tag === 'snapshot' || k.tag === 'patches' || k.tag === 'patch')) return
+	throw new Error(`snapshot requested but the answer (version ${version}) carries no data`)
 }
 
 /** Map a decoded mutation onto the public event shape. */

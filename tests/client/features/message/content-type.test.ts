@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import {
+	SEND_TYPE_WRAPPERS,
 	audioStickerSound,
+	eventKind,
 	getContentType,
 	isAudioSticker,
 	isLottieSticker,
 	messageText,
 	normalizeMessageContent,
 	stickerReactionParentKey,
+	unwrapForSend,
 } from '../../../../src/client/features/message/content-type.js'
 
 describe('audio sticker + sticker reaction (real wire shapes)', () => {
@@ -139,5 +142,69 @@ describe('getContentType / messageText with the newer wrappers', () => {
 		expect(
 			messageText({ spoilerMessage: { message: { extendedTextMessage: { text: 'surprise' } } } }),
 		).toBe('surprise')
+	})
+})
+
+describe('unwrapForSend', () => {
+	const image = { imageMessage: { mimetype: 'image/jpeg' } }
+
+	it('looks through every send-side wrapper, nested, to the real content', () => {
+		for (const key of SEND_TYPE_WRAPPERS) {
+			expect(unwrapForSend({ [key]: { message: image } })).toBe(image)
+		}
+		const nested = { ephemeralMessage: { message: { viewOnceMessageV2: { message: image } } } }
+		expect(unwrapForSend(nested)).toBe(image)
+	})
+
+	it('stops at five levels', () => {
+		let m: Record<string, unknown> = image
+		for (let i = 0; i < 6; i++) m = { ephemeralMessage: { message: m } }
+		const out = unwrapForSend(m)
+		expect(out).toHaveProperty('ephemeralMessage')
+		expect(out).not.toBe(image)
+	})
+
+	it('leaves the wrappers a send must keep as they are', () => {
+		for (const key of [
+			'groupStatusMessage',
+			'groupStatusMessageV2',
+			'groupStatusMentionMessage',
+			'deviceSentMessage',
+			'pollCreationOptionImageMessage',
+		]) {
+			const m = { [key]: { message: image } }
+			expect(unwrapForSend(m)).toBe(m)
+		}
+	})
+
+	it('returns undefined for nothing, and the message itself when it is not wrapped', () => {
+		expect(unwrapForSend(null)).toBeUndefined()
+		expect(unwrapForSend(undefined)).toBeUndefined()
+		expect(unwrapForSend(image)).toBe(image)
+	})
+})
+
+describe('eventKind', () => {
+	const card = { eventMessage: { name: 'Party' } }
+
+	it('is "creation" for an event card, bare or wrapped', () => {
+		expect(eventKind(card)).toBe('creation')
+		expect(eventKind({ viewOnceMessage: { message: card } })).toBe('creation')
+		expect(eventKind({ viewOnceMessageV2: { message: card } })).toBe('creation')
+		expect(eventKind({ viewOnceMessageV2Extension: { message: card } })).toBe('creation')
+		expect(eventKind({ ephemeralMessage: { message: card } })).toBe('creation')
+	})
+
+	it('is "edit" for an EVENT_EDIT envelope, by name or by wire number', () => {
+		expect(eventKind({ secretEncryptedMessage: { secretEncType: 'EVENT_EDIT' } })).toBe('edit')
+		expect(eventKind({ secretEncryptedMessage: { secretEncType: 1 } })).toBe('edit')
+	})
+
+	it('is undefined for everything else', () => {
+		expect(eventKind(null)).toBeUndefined()
+		expect(eventKind({ conversation: 'hi' })).toBeUndefined()
+		expect(eventKind({ secretEncryptedMessage: { secretEncType: 'MESSAGE_EDIT' } })).toBeUndefined()
+		expect(eventKind({ secretEncryptedMessage: { secretEncType: 'POLL_EDIT' } })).toBeUndefined()
+		expect(eventKind({ encEventResponseMessage: {} })).toBeUndefined()
 	})
 })

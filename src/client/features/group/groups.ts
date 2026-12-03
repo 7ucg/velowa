@@ -28,18 +28,36 @@ export interface GroupMetadata {
 	restrict: boolean
 	/** Only admins may send messages. */
 	announce: boolean
+	/**
+	 * Whether group-history sharing is on for this group at all (the `<group_history/>` child of
+	 * `w:g2`'s `<group>`). This is distinct from {@link GroupShareHistoryMode} (`memberAddAll`'s sibling,
+	 * set via `Client.setGroupShareHistory`), which says *who* may send the history once sharing is on;
+	 * this flag is whether a new/non-admin member can see it at all. Read-only here: no documented `w:g2`
+	 * stanza is known to set it directly (the write path is the `group_history_toggle` app-state action,
+	 * `Client.setGroupHistoryEnabled`), so its presence is reported but not inferred beyond "on/off".
+	 */
+	historyEnabled: boolean
 	isCommunity: boolean
 	isCommunityAnnounce: boolean
 	linkedParent?: string
 	joinApprovalMode: boolean
 	/** `all_member_add` when every member may add participants. */
 	memberAddAll: boolean
+	/** Who may share the group's history with a newly added member (`member_share_group_history_mode`), as announced. */
+	shareHistoryMode?: string
 	ephemeralDuration?: number
 	participants: GroupParticipant[]
 }
 
 export type ParticipantAction = 'add' | 'remove' | 'promote' | 'demote'
 export type GroupSetting = 'announcement' | 'not_announcement' | 'locked' | 'unlocked'
+
+/**
+ * Who may share a group's past messages with someone who joins later. The create stanza spells these in
+ * lower case; the `w:mex` setter that changes it afterwards wants them upper-cased
+ * (`Client.setGroupShareHistory`), so do not share one spelling between the two.
+ */
+export type GroupShareHistoryMode = 'all_member_share' | 'admin_share'
 
 const kids = (n: BinaryNode | undefined, tag?: string): BinaryNode[] =>
 	n && Array.isArray(n.content) ? n.content.filter((c) => tag === undefined || c.tag === tag) : []
@@ -84,6 +102,7 @@ export function parseGroup(nodeOrResult: BinaryNode): GroupMetadata {
 		addressingMode: a['addressing_mode'] === 'lid' ? 'lid' : 'pn',
 		restrict: kids(group, 'locked').length > 0,
 		announce: kids(group, 'announcement').length > 0,
+		historyEnabled: kids(group, 'group_history').length > 0,
 		isCommunity: kids(group, 'parent').length > 0,
 		isCommunityAnnounce: kids(group, 'default_sub_group').length > 0,
 		...(kids(group, 'linked_parent')[0]?.attrs['jid'] && {
@@ -91,6 +110,9 @@ export function parseGroup(nodeOrResult: BinaryNode): GroupMetadata {
 		}),
 		joinApprovalMode: kids(group, 'membership_approval_mode').length > 0,
 		memberAddAll: text(kids(group, 'member_add_mode')[0]) === 'all_member_add',
+		...(text(kids(group, 'member_share_group_history_mode')[0]) && {
+			shareHistoryMode: text(kids(group, 'member_share_group_history_mode')[0])!,
+		}),
 		...(eph && { ephemeralDuration: Number(eph) }),
 		participants,
 	}
@@ -389,12 +411,26 @@ export class Groups {
 		return out
 	}
 
-	async create(subject: string, participants: string[], meId = ''): Promise<GroupMetadata> {
+	/**
+	 * Create a group. `shareHistoryMode` states who may later share the group's history with a new
+	 * member; the app always sends it at creation and defaults to letting every member do so. Leaving it
+	 * off entirely means the group is created with whatever the server picks, which is not necessarily
+	 * the same thing.
+	 */
+	async create(
+		subject: string,
+		participants: string[],
+		meId = '',
+		shareHistoryMode: GroupShareHistoryMode = 'all_member_share',
+	): Promise<GroupMetadata> {
 		const res = await this.#query('@g.us', 'set', [
 			{
 				tag: 'create',
 				attrs: { subject, key: generateMessageId(meId || '0@s.whatsapp.net') },
-				content: participants.map((jid) => ({ tag: 'participant', attrs: { jid } })),
+				content: [
+					...participants.map((jid) => ({ tag: 'participant', attrs: { jid } })),
+					{ tag: 'member_share_group_history_mode', attrs: {}, content: shareHistoryMode },
+				],
 			},
 		])
 		return parseGroup(res)

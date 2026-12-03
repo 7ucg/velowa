@@ -19,6 +19,8 @@ describe('Communities', () => {
 		const meta = await c.create('Comm', 'Info')
 		expect(meta.isCommunity).toBe(true)
 		const create = kids(sent[0]!)[0]!
+		// A community's own create stanza is the parent, and the server rejects a
+		// member_share_group_history_mode child on it - only sub-groups carry one.
 		expect(kids(create).map((k) => k.tag)).toEqual([
 			'description',
 			'parent',
@@ -44,6 +46,10 @@ describe('Communities', () => {
 		)
 		await c.createGroup('Sub', ['a@lid'], '1203631111@g.us')
 		expect(kids(kids(sent[0]!)[0]!, 'linked_parent')[0]!.attrs).toEqual({ jid: '1203631111@g.us' })
+		// A sub-group is an ordinary group at creation time, so it does carry the history-share mode.
+		expect(kids(kids(sent[0]!)[0]!, 'member_share_group_history_mode')[0]!.content).toBe(
+			'all_member_share',
+		)
 		await c.linkGroup('x@g.us', '1203631111@g.us')
 		await c.unlinkGroup('x@g.us', '1203631111@g.us', true)
 		expect(sent[1]!.attrs['to']).toBe('1203631111@g.us')

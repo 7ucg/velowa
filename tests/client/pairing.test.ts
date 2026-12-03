@@ -3,6 +3,7 @@ import { createHmac } from 'node:crypto'
 import protobuf from 'protobufjs'
 import { describe, expect, it } from 'vitest'
 import { initAuthCreds } from '../../src/auth/creds.js'
+import type { BinaryNode } from '../../src/codec/index.js'
 import { newIdentityKeyPair, xeddsaSign } from '../../src/crypto/signal.js'
 import {
 	HISTORY_SYNC_FLAGS,
@@ -13,6 +14,7 @@ import {
 	DEFAULT_CONFIG,
 	guestPayload,
 	handlePairSuccess,
+	historySyncConfigOf,
 	loginPayload,
 	qrString,
 	registrationPayload,
@@ -93,6 +95,33 @@ describe('client payloads', () => {
 		expect(() => checkDeviceConfig({ historySync: { nope: true } as never })).toThrow(/not a flag/)
 	})
 
+	it('encodes the registration history config byte-identically to the shared helper', () => {
+		const creds = initAuthCreds()
+		const bytes = (cfg: any) => {
+			const reg = T('ClientPayload').toObject(
+				T('ClientPayload').decode(registrationPayload(creds, cfg)),
+				{ defaults: false, bytes: Buffer },
+			) as any
+			const props = T('DeviceProps').decode(reg.devicePairingData.deviceProps)
+			return Buffer.from(
+				T('DeviceProps.HistorySyncConfig')
+					.encode(T('DeviceProps').toObject(props, { defaults: false }).historySyncConfig)
+					.finish(),
+			)
+		}
+		for (const historySync of [undefined, 'all', { onDemandReady: true }] as const) {
+			const cfg = { ...DEFAULT_CONFIG, ...(historySync && { historySync }) }
+			const direct = Buffer.from(
+				T('DeviceProps.HistorySyncConfig').encode(historySyncConfigOf(cfg)).finish(),
+			)
+			expect(bytes(cfg).equals(direct)).toBe(true)
+		}
+		expect(historySyncConfigOf(DEFAULT_CONFIG)).toMatchObject({
+			fullSyncDaysLimit: 30,
+			storageQuotaMb: 10240,
+		})
+	})
+
 	it('rejects names that are not WhatsApp enums', () => {
 		expect(() => checkDeviceConfig({ releaseChannel: 'NIGHTLY' as never })).toThrow(/RELEASE, BETA/)
 		expect(() => checkDeviceConfig({ platformType: 'TOASTER' as never })).toThrow(/platformType/)
@@ -136,7 +165,10 @@ describe('client payloads', () => {
 })
 
 describe('pair-success', () => {
-	function stanza(creds = initAuthCreds(), tamper = false) {
+	function stanza(
+		creds = initAuthCreds(),
+		tamper = false,
+	): { creds: ReturnType<typeof initAuthCreds>; node: BinaryNode } {
 		const accountKey = newIdentityKeyPair()
 		const deviceIdentity = T('ADVDeviceIdentity')
 			.encode(T('ADVDeviceIdentity').fromObject({ rawId: 1, timestamp: 1, keyIndex: 3 }))
@@ -157,7 +189,7 @@ describe('pair-success', () => {
 		const hmac = createHmac('sha256', Buffer.from(creds.advSecretKey, 'base64'))
 			.update(details)
 			.digest()
-		if (tamper) hmac[0] ^= 1
+		if (tamper) hmac[0] = hmac[0]! ^ 1
 		const content = T('ADVSignedDeviceIdentityHMAC')
 			.encode(T('ADVSignedDeviceIdentityHMAC').fromObject({ details, hmac }))
 			.finish()

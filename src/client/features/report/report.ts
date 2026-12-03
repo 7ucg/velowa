@@ -1,5 +1,5 @@
 // velowa (https://github.com/7ucg/velowa) (c) 2026 Baron. Copying any part of this file, however small, requires credit: see LICENSE.
-import { hkdfSync } from 'node:crypto'
+import { hkdfSync, randomBytes } from 'node:crypto'
 import type { BinaryNode } from '../../../codec/index.js'
 import { encodeProto } from '../../proto.js'
 import { reportableContent } from '../../reporting.js'
@@ -31,6 +31,141 @@ export const REPORT_FLOWS = {
 	/** Report from the media viewer. */
 	mediaViewer: 'media_viewer',
 } as const
+
+/**
+ * Every `spam_flow` entry point the app's enum carries (97), grouped by the surface it comes from, in the
+ * app's own order. 19 of these are refused by the client's own check before any stanza is sent (see
+ * `REJECTED_FLOWS`); the other 78 are accepted. `REPORT_FLOWS` above is just the ergonomic shortlist of the
+ * valid ones a host usually wants. Full catalogue here so any valid flow can be passed by name/string.
+ */
+export const REPORT_FLOW_SURFACES = {
+	/** Chat / 1:1 */
+	chat: [
+		'chat',
+		'message_menu',
+		'overflow_menu',
+		'overflow_menu_report',
+		'overflow_menu_block',
+		'block_dialog',
+		'block_header_chat',
+		'chat_list_block',
+		'chat_list_context_menu_block',
+		'chat_list_noinsub_block',
+		'chat_list_swipe_delete_block_upsell',
+		'chat_list_swipe_delete_report_upsell',
+		'triggered_block',
+		'notification_block',
+		'missed_call_notification_block',
+		'feedback_not_interested_block',
+		'user_controls_stop_block',
+		'media_viewer',
+		'view_once_viewer',
+		'account_info',
+		'account_info_block',
+		'account_info_report',
+		'account_info_report_as_guest_user',
+		'album_media_menu_report',
+		'iab_menu_report',
+		'extension_menu_report',
+		'comment_actions_bottom_sheet',
+		'payment_transaction_report',
+	],
+	/** 1:1 spam banners */
+	spamBanner: [
+		'1_1_spam_banner_block',
+		'1_1_spam_banner_report',
+		'1_1_old_spam_banner_block',
+		'one_to_one_spam_banner_block_server_flagged_suspicious',
+		'user_initiated_chat_suspicious_banner_block',
+		'user_initiated_chat_suspicious_banner_safety_tools_block',
+		'user_initiated_chat_suspicious_banner_safety_tools_report',
+		'dependant_chat_request_banner_decline_report_upsell',
+		'dependant_unknown_conversation_trust_signals_block',
+	],
+	/** FMX safety cards */
+	fmxCard: [
+		'chat_fmx_card_block',
+		'chat_fmx_card_block_suspicious',
+		'chat_fmx_card_block_server_flagged_suspicious',
+		'chat_fmx_card_report_as_guest_user',
+		'chat_fmx_card_safety_tools_block',
+		'chat_fmx_card_safety_tools_block_suspicious',
+		'chat_fmx_card_safety_tools_report',
+		'chat_fmx_card_safety_tools_report_suspicious',
+		'user_initiated_chat_fmx_card_safety_tools_block',
+		'user_initiated_chat_fmx_card_safety_tools_report',
+		'trust_question_bottomsheet_block_server_flagged_suspicious',
+	],
+	/** On-device scam alerts */
+	scamAlert: [
+		'odml_scam_alert_blocked_composer_block',
+		'odml_scam_alert_bottom_sheet_block',
+		'odml_scam_alert_bottom_sheet_trust',
+		'odml_scam_alert_fmx_card_block',
+		'odml_scam_alert_fmx_card_trust',
+		'odml_scam_alert_suspicious_banner_block',
+		'odml_scam_alert_suspicious_banner_trust',
+	],
+	/** Group / community */
+	group: [
+		'group_info',
+		'group_info_report',
+		'group_info_leave_report_upsell',
+		'group_spam_banner_exit',
+		'group_spam_banner_exit_group_history',
+		'group_spam_banner_report',
+		'left_group_spam_banner_report',
+		'group_safety_check_bottom_sheet',
+		'group_fmx_card_leave',
+		'group_fmx_card_leave_non_suspicious',
+		'group_chatlist_leave_report_upsell',
+		'group_chatlist_swipe_leave_report_upsell',
+		'group_overflow_menu_leave_report_upsell',
+		'community_home',
+		'community_announcement_group_suspicious_banner_exit_dialog',
+		'community_home_suspicious_banner_exit_dialog',
+		'overflow_menu_community_report',
+	],
+	/** Calls */
+	call: [
+		'call_log',
+		'call_log_block',
+		'call_detail_overflow_report',
+		'call_detail_safety_tools_block',
+		'call_detail_safety_tools_report',
+		'call_spam_dialog_block',
+		'call_spam_dialog_report',
+		'guest_call_report',
+		'guest_call_participant_report',
+	],
+	/** Channels / status / events */
+	channel: [
+		'newsletter_info_report',
+		'newsletter_question_response_report',
+		'channel_status_report',
+		'status_post_report',
+		'status_question_answer',
+		'wamo_channel_report',
+		'event_home_report',
+		'event_info_report',
+	],
+	/** Business (Coexistence) */
+	business: [
+		'biz_account_info_block',
+		'biz_block_header_chat',
+		'biz_block_list',
+		'biz_call_log_block',
+		'biz_overflow_menu_block',
+		'biz_spam_banner_block',
+		'ent_client',
+		'frx',
+	],
+} as const
+
+/** The full set of every known `spam_flow` string (97), flattened from `REPORT_FLOW_SURFACES`. */
+export const ALL_REPORT_FLOWS: ReadonlySet<string> = new Set(
+	Object.values(REPORT_FLOW_SURFACES).flat(),
+)
 
 /** Values the app's own check refuses (it throws "Invalid BlockSpamReportOrigin value" before sending). */
 const REJECTED_FLOWS = new Set([
@@ -71,6 +206,9 @@ export interface ReportedMessage {
 	meId?: string
 	/** What the server attached to a message we received: its `reporting_tag` and the sender's token. */
 	reporting?: { tag?: Uint8Array; token?: Uint8Array; version?: number }
+	/** WhatsApp's internal message-type int, emitted as `<raw local_message_type>` when known (the app sends
+	 * it; the mapping is internal, so it is omitted rather than guessed when absent). */
+	localMessageType?: number
 }
 
 export interface ReportOptions {
@@ -115,48 +253,63 @@ const normalize = (jid: string): string => jid.replace(/:\d+@/, '@')
 /** The evidence node of one message: the plain protobuf, a reporting token and the key that checks it. */
 export function reportedMessageNode(m: ReportedMessage, kind: ReportKind): BinaryNode {
 	const plain = encodeProto('Message', m.message)
-	const secret = (m.message['messageContextInfo'] as { messageSecret?: Uint8Array } | undefined)
-		?.messageSecret
+	// A decoded message (the `message` event, and so `ReportStore`) carries proto `bytes` as base64 strings
+	// (`toObject({ bytes: String })`). The report-token key must be derived from the secret's real bytes, so a
+	// string is decoded here - otherwise hkdf would key off the base64 text and the server would reject the proof.
+	const rawSecret = (
+		m.message['messageContextInfo'] as { messageSecret?: Uint8Array | string } | undefined
+	)?.messageSecret
+	const secret = typeof rawSecret === 'string' ? Buffer.from(rawSecret, 'base64') : rawSecret
 	const content = reportableContent(plain)
-	const evidence: BinaryNode[] = []
-	// Only messages the server tagged on delivery can be proven: the report carries the sender's token and the key
-	// derived from the message secret. For our own messages the server has no tag, and a token it cannot match gets
-	// no answer at all, so they go as plain content.
-	if (!m.fromMe && m.reporting?.tag && m.reporting.token && secret && content) {
-		const key = Buffer.from(
-			hkdfSync(
-				'sha256',
-				secret,
-				Buffer.alloc(0),
-				Buffer.concat([
-					Buffer.from(m.id),
-					Buffer.from(m.participant ?? m.chat),
-					// receiver: the group in a group, our own JID in a chat (set when the message is stored)
-					Buffer.from(m.chat.endsWith('@g.us') ? m.chat : (m.meId ?? m.chat)),
-					Buffer.from('Report Token'),
-				]),
-				32,
-			),
-		)
-		evidence.push(
-			{
-				tag: 'reporting',
-				attrs: {},
-				content: [{ tag: 'reporting_tag', attrs: {}, content: m.reporting.tag }],
-			},
-			{
-				tag: 'content_validation',
-				attrs: { type: 'e2e_proto_message' },
-				content: [
-					{
-						tag: 'reporting_token',
-						attrs: { v: String(m.reporting.version ?? 2) },
-						content: m.reporting.token,
-					},
-					{ tag: 'reporting_token_key', attrs: {}, content: key },
-				],
-			},
-		)
+	// Evidence in the exact shape a real WhatsApp Web report sends (from a captured, server-accepted report):
+	// the message's reporting tag goes under `<reporting>` as a `<reporting_validation>` block - a
+	// `<reporting_tag id ts_s>`(20 bytes), and when the sender's token is known also a `<reporting_content>`
+	// (the reportable proto that is HMAC'd) and a `<content_validation>` carrying the token and the key
+	// derived from the message secret. `<raw>` (the full proto) comes AFTER `<reporting>`, not before.
+	const reporting: BinaryNode[] = []
+	// Only messages the server tagged on delivery can be proven; our own messages have no tag and go as plain
+	// content. The tag alone still goes up (the real client sends tag-only validations too).
+	if (!m.fromMe && m.reporting?.tag) {
+		const validation: BinaryNode[] = [
+			{ tag: 'reporting_tag', attrs: { id: m.id, ts_s: String(m.t) }, content: m.reporting.tag },
+		]
+		if (m.reporting.token && secret && content) {
+			// Key = HKDF-SHA256(messageSecret, info = id ‖ sender ‖ receiver ‖ "Report Token"), empty salt
+			// (HMAC zero-pads it to the scheme's 32-zero-byte salt). Use case 5 of the message-secret
+			// derivation: the native report-time call is A06(chat, sender, stanzaId, secret) →
+			// WCMMessageSecretAPIUsecaseCreateDerived(secret, stanzaId, sender, receiver=chat, 5) - the
+			// receiver is the chat jid (the group in a group, the contact in a 1:1), NOT our own jid.
+			const key = Buffer.from(
+				hkdfSync(
+					'sha256',
+					secret,
+					Buffer.alloc(0),
+					Buffer.concat([
+						Buffer.from(m.id),
+						Buffer.from(m.participant ?? m.chat),
+						Buffer.from(m.chat),
+						Buffer.from('Report Token'),
+					]),
+					32,
+				),
+			)
+			validation.push(
+				{ tag: 'reporting_content', attrs: {}, content },
+				{
+					tag: 'content_validation',
+					attrs: {},
+					content: [
+						{
+							tag: 'reporting_token',
+							attrs: { v: String(m.reporting.version ?? 2) },
+							content: m.reporting.token,
+						},
+						{ tag: 'reporting_token_key', attrs: {}, content: key },
+					],
+				},
+			)
+		}
+		reporting.push({ tag: 'reporting_validation', attrs: {}, content: validation })
 	}
 	const mediatype = MEDIA_TYPES.find(([k]) => m.message[k])?.[1]
 	const who: Record<string, string> = m.fromMe
@@ -171,12 +324,18 @@ export function reportedMessageNode(m: ReportedMessage, kind: ReportKind): Binar
 			...(kind === 'group' && !m.fromMe && m.participant ? { participant: m.participant } : {}),
 		},
 		content: [
+			...(reporting.length ? [{ tag: 'reporting', attrs: {}, content: reporting } as BinaryNode] : []),
 			{
 				tag: 'raw',
-				attrs: { v: '2', ...(mediatype && { mediatype }) },
+				attrs: {
+					v: '2',
+					...(m.localMessageType !== undefined && {
+						local_message_type: String(m.localMessageType),
+					}),
+					...(mediatype && { mediatype }),
+				},
 				content: plain,
 			},
-			...evidence,
 		],
 	}
 }
@@ -196,6 +355,10 @@ export function buildReport(
 		throw new Error(`report flow "${flow}" is refused by the app itself`)
 	if (o.wiTraceId !== undefined && o.wiTraceId.length !== 24)
 		throw new Error('wiTraceId must be exactly 24 characters')
+	// The real client always sends a `wi_trace_id`: 16 random bytes as base64 (24 chars). Generate one when
+	// the caller gives none, so our report matches a genuine one on the wire (a captured WhatsApp Web report
+	// carries it on every `spam_list`, even an evidence-less profile report).
+	const wiTraceId = o.wiTraceId ?? randomBytes(16).toString('base64')
 	const messages = (o.messages ?? []).slice(-210)
 	if ((kind === 'group' || kind === 'newsletter') && o.subject === undefined)
 		throw new Error(
@@ -210,7 +373,7 @@ export function buildReport(
 				attrs: {
 					jid: normalize(jid),
 					spam_flow: flow,
-					...(o.wiTraceId && { wi_trace_id: o.wiTraceId }),
+					wi_trace_id: wiTraceId,
 					...(o.isKnownChat !== undefined && { is_known_chat: String(o.isKnownChat) }),
 					...(o.subject !== undefined && { subject: o.subject }),
 					...(o.source && { source: normalize(o.source) }),

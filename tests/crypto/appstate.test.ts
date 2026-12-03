@@ -36,7 +36,7 @@ describe('AppStateCollection', () => {
 	it('is transactional: a tampered patch is rejected and leaves the state untouched', () => {
 		const { patch } = buildGenesisPatch(master, keyId, 'regular', ['x'], 1)
 		const bad = patch.slice()
-		bad[bad.length - 40] ^= 1 // inside the snapshot/patch MAC area
+		bad[bad.length - 40] = bad[bad.length - 40]! ^ 1 // inside the snapshot/patch MAC area
 		const c = newAppStateCollection('regular')
 		expect(() => c.applyPatch(bad, lookup, () => undefined)).toThrow()
 		expect(c.version).toBe(0)

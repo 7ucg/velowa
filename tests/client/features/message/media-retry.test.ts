@@ -5,12 +5,13 @@ import {
 	decryptMediaRetry,
 	mediaRetryRequest,
 } from '../../../../src/client/features/message/media-retry.js'
+import type { BinaryNode } from '../../../../src/codec/index.js'
 import { encodeProto } from '../../../../src/client/proto.js'
 
 const mediaKey = randomBytes(32)
 const key = { remoteJid: '1@s.whatsapp.net', id: 'ABC', fromMe: false }
 
-function answer(result: string, directPath?: string) {
+function answer(result: string, directPath?: string, messageSecret?: Uint8Array): BinaryNode {
 	const k = Buffer.from(
 		hkdfSync('sha256', mediaKey, Buffer.alloc(0), 'WhatsApp Media Retry Notification', 32),
 	)
@@ -18,7 +19,12 @@ function answer(result: string, directPath?: string) {
 	const c = createCipheriv('aes-256-gcm', k, iv)
 	c.setAAD(Buffer.from('ABC'))
 	const body = Buffer.concat([
-		c.update(encodeProto('MediaRetryNotification', { stanzaId: 'ABC', result, directPath })),
+		c.update(encodeProto('MediaRetryNotification', {
+				stanzaId: 'ABC',
+				result,
+				directPath,
+				...(messageSecret && { messageSecret }),
+			})),
 		c.final(),
 		c.getAuthTag(),
 	])
@@ -55,6 +61,15 @@ describe('media retry', () => {
 			result: 'SUCCESS',
 			directPath: '/v/t62/new.enc',
 		})
+	})
+
+	it('exposes the messageSecret when the phone sent one and omits it otherwise', () => {
+		const secret = randomBytes(32)
+		const ev = decodeMediaRetryNode(answer('SUCCESS', '/v/t62/new.enc', secret))!
+		const r = decryptMediaRetry(ev.media!, mediaKey, 'ABC')
+		expect(Buffer.from(r.messageSecret!).equals(secret)).toBe(true)
+		const plain = decodeMediaRetryNode(answer('SUCCESS', '/v/t62/new.enc'))!
+		expect('messageSecret' in decryptMediaRetry(plain.media!, mediaKey, 'ABC')).toBe(false)
 	})
 
 	it('reports a failure of the phone and a wrong key', () => {

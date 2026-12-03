@@ -120,6 +120,76 @@ export function parseBlocklistNotification(node: BinaryNode): BlocklistChange {
 	}
 }
 
+export interface DeviceListUpdate {
+	/** Whose device list this is: our own account (the `<devices>` child of `account_sync`) or a contact
+	 * (a top-level `<notification type="devices">`). */
+	jid: string
+	/** The server's hash of the device set; a change to it is what signals the list moved. */
+	dhash?: string
+	/** Every device currently on the account: the bare JID is the primary, each companion carries its
+	 * key index. A companion appearing or vanishing here is how a link / unlink is learned. */
+	devices: { jid: string; keyIndex?: number }[]
+	timestamp?: number
+}
+
+/**
+ * The `<devices>` child of `<notification type="account_sync">` (our own linked devices) or a top-level
+ * `<notification type="devices">` (a contact's devices). Pushed whenever a device is linked or removed, so
+ * it is the live signal behind a companion being added or logged out. Pass either the notification (its
+ * `<devices>` child is found) or a bare `<devices>` node.
+ */
+export function parseDevicesNotification(node: BinaryNode): DeviceListUpdate | undefined {
+	const dev = node.tag === 'devices' ? node : kids(node, 'devices')[0]
+	if (!dev) return undefined
+	const devices = kids(dev, 'device')
+		.map((d) => ({
+			jid: d.attrs['jid'] ?? '',
+			...(d.attrs['key-index'] && { keyIndex: Number(d.attrs['key-index']) }),
+		}))
+		.filter((d) => {
+			if (!d.jid) return false
+			try {
+				jidDecode(d.jid)
+				return true
+			} catch {
+				return false
+			}
+		})
+	if (!devices.length && !dev.attrs['dhash']) return undefined
+	return {
+		jid: node.attrs['from'] ?? devices[0]?.jid ?? '',
+		...(dev.attrs['dhash'] && { dhash: dev.attrs['dhash'] }),
+		devices,
+		...(node.attrs['t'] && { timestamp: Number(node.attrs['t']) }),
+	}
+}
+
+export interface BusinessVerifiedName {
+	jid: string
+	/** The server's trust level for the name (`unknown`, `low`, `high`, …). */
+	verifiedLevel?: string
+	/** The certificate serial, stable per business, so a change means the verified name was re-issued. */
+	serial?: string
+	timestamp?: number
+}
+
+/**
+ * `<notification type="business">`: a business contact's verified name changed. The `<verified_name>`
+ * child's content is a signed certificate protobuf; the attributes (jid, level, serial) are what a host
+ * acts on, so this surfaces those without decoding the blob.
+ */
+export function parseBusinessNotification(node: BinaryNode): BusinessVerifiedName | undefined {
+	const vn = kids(node, 'verified_name')[0]
+	const jid = vn?.attrs['jid'] ?? node.attrs['from']
+	if (!jid) return undefined
+	return {
+		jid,
+		...(vn?.attrs['verified_level'] && { verifiedLevel: vn.attrs['verified_level'] }),
+		...(vn?.attrs['serial'] && { serial: vn.attrs['serial'] }),
+		...(node.attrs['t'] && { timestamp: Number(node.attrs['t']) }),
+	}
+}
+
 export type ContactChange =
 	| { action: 'update'; jid: string; timestamp?: number }
 	| {

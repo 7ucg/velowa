@@ -68,7 +68,7 @@ describe('guestReg', () => {
 
 	it('propagates a non-200 status with the body', async () => {
 		const creds = initAuthCreds()
-		const fetch = (async () => ({ status: 403, text: async () => 'blocked' })) as typeof globalThis.fetch
+		const fetch = (async () => ({ status: 403, text: async () => 'blocked' })) as unknown as typeof globalThis.fetch
 		const result = await guestReg(creds, DEFAULT_CONFIG, {
 			inviteCode: 'tok',
 			guestName: 'x',

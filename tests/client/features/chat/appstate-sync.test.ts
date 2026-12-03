@@ -7,6 +7,8 @@ import { buildGenesisPatch, keyId, master } from '../../../helpers/appstate.test
 import { ProtocolLogger } from '../../../../src/logging/protocol-logger.js'
 import { encodeProto, protoType } from '../../../../src/client/proto.js'
 import { AppStateSync, interpret } from '../../../../src/client/features/chat/appstate-sync.js'
+import * as act from '../../../../src/client/features/chat/chat-actions.js'
+import { ConnectionClosedError, Receiver } from '../../../../src/client/receiver.js'
 import type { AppStateEvent } from '../../../../src/client/features/chat/appstate-sync.js'
 
 const collectionAnswer = (
@@ -238,5 +240,57 @@ describe('interpret', () => {
 			interpret(ev('setting_pushName', { pushNameSetting: { name: 'Alex' } }, 'set', [])).pushName,
 		).toBe('Alex')
 		expect(interpret(ev('label_edit', {})).chat).toBeUndefined()
+	})
+})
+
+describe('AppStateSync push when the connection closes', () => {
+	const isPatch = (n: BinaryNode) => {
+		const col = (((n.content as BinaryNode[])[0]!.content as BinaryNode[]) ?? [])[0]!
+		return Array.isArray(col.content) && col.content.some((c) => c.tag === 'patch')
+	}
+
+	it('rejects with the typed error, leaves the state untouched and lets the next push start clean', async () => {
+		let closed = true
+		const { sync, requests, events } = harness((req) => {
+			if (isPatch(req)) {
+				if (closed) throw new ConnectionClosedError()
+				return { tag: 'iq', attrs: { type: 'result' } }
+			}
+			return collectionAnswer('regular', [], { version: '0' })
+		})
+		sync.addKeys([{ keyId, keyData: master }])
+		const m = act.archive('4915600000000@s.whatsapp.net', true)
+		await expect(sync.push(m.collection, [act.toOutgoing(m)])).rejects.toBeInstanceOf(
+			ConnectionClosedError,
+		)
+		expect(events).toHaveLength(0)
+		closed = false
+		await sync.push(m.collection, [act.toOutgoing(m)])
+		const versions = requests.filter(isPatch).map((r) => collectionReq(r).attrs['version'])
+		// both attempts are built on the same base: the failed one did not advance the collection
+		expect(versions).toEqual(['0', '0'])
+		expect(events).toHaveLength(1)
+	})
+
+	it('a push waiting on a never-answered request fails promptly when the receiver fails its pending requests', async () => {
+		const receiver = new Receiver({
+			send: () => {},
+		} as unknown as ConstructorParameters<typeof Receiver>[0])
+		const sync = new AppStateSync({
+			dir: mkdtempSync(join(tmpdir(), 'velowa-as-')),
+			request: (n) => receiver.request(n),
+			logger: new ProtocolLogger({ enabled: false }),
+			onEvent: () => {},
+		})
+		sync.addKeys([{ keyId, keyData: master }])
+		const m = act.archive('4915600000000@s.whatsapp.net', true)
+		const pushed = sync.push(m.collection, [act.toOutgoing(m)])
+		const outcome = pushed.then(
+			() => 'ok',
+			(e: unknown) => e,
+		)
+		await new Promise((r) => setTimeout(r, 10))
+		receiver.failPending(new ConnectionClosedError())
+		expect(await outcome).toBeInstanceOf(ConnectionClosedError)
 	})
 })

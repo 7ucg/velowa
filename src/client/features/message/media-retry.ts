@@ -85,6 +85,10 @@ export interface MediaRetryResult {
 	/** `SUCCESS`, `NOT_FOUND`, `DECRYPTION_ERROR` or `GENERAL_ERROR`. */
 	result: string
 	directPath?: string
+	/** `MediaRetryNotification.messageSecret` (field 4), when the phone populated it. WhatsApp Web does not use
+	 * it to decrypt the re-upload (the original `mediaKey` still does that); surfaced verbatim for callers that
+	 * inspect or persist notification fields. Secret material: do not log it. */
+	messageSecret?: Uint8Array
 }
 
 export function decryptMediaRetry(
@@ -101,6 +105,12 @@ export function decryptMediaRetry(
 	const n = t.toObject(t.decode(plain), { enums: String }) as {
 		result?: string
 		directPath?: string
+		messageSecret?: Uint8Array
 	}
-	return { result: n.result ?? 'GENERAL_ERROR', ...(n.directPath && { directPath: n.directPath }) }
+	return {
+		result: n.result ?? 'GENERAL_ERROR',
+		...(n.directPath && { directPath: n.directPath }),
+		// Copied out of protobufjs's Buffer, and left absent (not undefined) when the phone sent none.
+		...(n.messageSecret?.length && { messageSecret: new Uint8Array(n.messageSecret) }),
+	}
 }

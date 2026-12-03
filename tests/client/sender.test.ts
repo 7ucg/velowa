@@ -1,7 +1,10 @@
-import { createHmac } from 'node:crypto'
-import { describe, expect, it } from 'vitest'
+import { createHmac, randomBytes } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import { describe, expect, it, vi } from 'vitest'
+import type { BinaryNode } from '../../src/codec/index.js'
 import { newIdentityKeyPair } from '../../src/crypto/signal.js'
 import { unpadRandomMax16 } from '../../src/client/receiver.js'
+import { secretEncryptedMessage } from '../../src/client/features/message/comment.js'
 import {
 	deviceOf,
 	generateMessageId,
@@ -278,6 +281,150 @@ describe('Sender: groups', () => {
 	})
 })
 
+describe('Sender: sender-key memory', () => {
+	const group = '120363000000000001@g.us'
+	const adminJid = '4915622222222@s.whatsapp.net'
+	const toJids = (st: BinaryNode): string[] =>
+		kids(kids(st, 'participants')[0] ?? { tag: 'x', attrs: {} }, 'to').map((p) => p.attrs['jid']!)
+	const readMemory = (path: string): Record<string, string[]> =>
+		existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {}
+	const failNextAck = (sender: object): void => {
+		const { receiver } = (sender as { d: { receiver: { sendAndWaitAck: () => Promise<unknown> } } })
+			.d
+		vi.spyOn(receiver, 'sendAndWaitAck').mockRejectedValueOnce(new Error('ack timeout'))
+	}
+
+	it('hands the current key to every device on a normal send after a split send', async () => {
+		const { sender, stanzas, bob0, bob1, memoryPath } = await world({
+			extraRemote: { jid: adminJid, regId: 4 },
+			groupAdmin: adminJid,
+		})
+		await sender.sendText(group, 'before')
+		expect(Object.keys(readMemory(memoryPath))).toHaveLength(1)
+
+		await sender.sendSplitGroupMessage(group, {
+			message: { conversation: 'admins' },
+			selfMessage: { conversation: 'members' },
+			wait: 0,
+			adminWait: 0,
+		})
+		// the split path never records anything: neither audience holds a key we still have
+		expect(readMemory(memoryPath)).toEqual({})
+
+		const before = stanzas.length
+		await sender.sendText(group, 'after')
+		const normal = stanzas[before]!
+		expect(toJids(normal).sort()).toEqual([bob0.jid, bob1.jid, adminJid].sort())
+		// the member really can decrypt the new skmsg with the key from that distribution
+		const mine = kids(kids(normal, 'participants')[0]!, 'to').find(
+			(p) => p.attrs['jid'] === bob0.jid,
+		)!
+		const enc = kids(mine, 'enc')[0]!
+		const dist = await bob0.cipher.decrypt(
+			'4915600000000',
+			23,
+			enc.attrs['type'] as 'pkmsg' | 'msg',
+			enc.content as Uint8Array,
+		)
+		await bob0.cipher.processSenderKeyDistribution(
+			group,
+			'4915600000000.23',
+			new Uint8Array(
+				decodeMsg(dist.plaintext)['senderKeyDistributionMessage']
+					.axolotlSenderKeyDistributionMessage,
+			),
+		)
+		const plain = await bob0.cipher.groupDecrypt(
+			group,
+			'4915600000000.23',
+			kids(normal, 'enc').find((e) => e.attrs['type'] === 'skmsg')!.content as Uint8Array,
+		)
+		expect(decodeMsg(plain)['extendedTextMessage'].text).toBe('after')
+		// and the memory describes the key that is really in use again
+		expect(Object.values(readMemory(memoryPath))[0]!.sort()).toEqual(
+			[bob0.jid, bob1.jid, adminJid].sort(),
+		)
+	})
+
+	it('re-sends the key to admins after a members-only split send', async () => {
+		const { sender, stanzas } = await world({
+			extraRemote: { jid: adminJid, regId: 4 },
+			groupAdmin: adminJid,
+		})
+		await sender.sendText(group, 'first')
+		await sender.sendSplitGroupMessage(group, {
+			selfMessage: { conversation: 'members only' },
+			sendToAdmins: false,
+			wait: 0,
+		})
+		const before = stanzas.length
+		await sender.sendText(group, 'again')
+		expect(toJids(stanzas[before]!)).toContain(adminJid)
+	})
+
+	it('forgets the group even when a split send fails half-way', async () => {
+		const { sender, memoryPath } = await world({
+			extraRemote: { jid: adminJid, regId: 4 },
+			groupAdmin: adminJid,
+		})
+		await sender.sendText(group, 'first')
+		expect(Object.keys(readMemory(memoryPath))).toHaveLength(1)
+		failNextAck(sender)
+		await expect(
+			sender.sendSplitGroupMessage(group, { selfMessage: { conversation: 'm' }, wait: 0 }),
+		).rejects.toThrow(/ack timeout/)
+		expect(readMemory(memoryPath)).toEqual({})
+	})
+
+	it('does not record a distribution the server never acked', async () => {
+		const { sender, memoryPath } = await world({ ackError: '479' })
+		await expect(sender.sendText(group, 'lost')).rejects.toThrow(/479/)
+		expect(existsSync(memoryPath)).toBe(false)
+
+		const flaky = await world()
+		failNextAck(flaky.sender)
+		await expect(flaky.sender.sendText(group, 'timeout')).rejects.toThrow(/ack timeout/)
+		expect(existsSync(flaky.memoryPath)).toBe(false)
+		// the retry therefore still carries the key for everyone
+		await flaky.sender.sendText(group, 'retry')
+		expect(toJids(flaky.stanzas[0]!).sort()).toEqual([flaky.bob0.jid, flaky.bob1.jid].sort())
+		expect(Object.values(readMemory(flaky.memoryPath))[0]!.sort()).toEqual(
+			[flaky.bob0.jid, flaky.bob1.jid].sort(),
+		)
+	})
+
+	it('survives a corrupt or unexpected memory file', async () => {
+		for (const raw of ['{not json', '[]', 'null', '"x"']) {
+			const { sender, stanzas, bob0, bob1 } = await world({ senderKeyMemoryFile: raw })
+			await sender.sendText(group, 'hi')
+			expect(toJids(stanzas[0]!).sort()).toEqual([bob0.jid, bob1.jid].sort())
+		}
+	})
+
+	it('drops malformed, legacy and foreign-key entries but keeps a valid one', async () => {
+		const mine = '4915600000000.23'
+		const bob0Jid = '4915611111111@s.whatsapp.net'
+		const bob1Jid = '4915611111111:1@s.whatsapp.net'
+		const { sender, stanzas, memoryPath } = await world({
+			extraRemote: { jid: adminJid, regId: 4 },
+			groupAdmin: adminJid,
+			senderKeyMemoryFile: JSON.stringify({
+				[`${group}|${mine}`]: [bob0Jid, bob1Jid],
+				[`${group}#only0|${mine}`]: [adminJid],
+				[`${group}|4915699999999.5`]: [adminJid],
+				'no-separator': [adminJid],
+				[`120363000000000002@g.us|${mine}`]: 'not-a-list',
+			}),
+		})
+		await sender.sendText(group, 'hi')
+		// the valid entry is honoured: only the admin, who is not listed, gets the key
+		expect(toJids(stanzas[0]!)).toEqual([adminJid])
+		expect(readMemory(memoryPath)).toEqual({
+			[`${group}|${mine}`]: [bob0Jid, bob1Jid, adminJid],
+		})
+	})
+})
+
 describe('Sender: channel polls and rich posts', () => {
 	it('keeps rich text as is and passes the poll meta node through on polls', async () => {
 		const { sender, stanzas } = await world()
@@ -298,7 +445,7 @@ describe('Sender: channel polls and rich posts', () => {
 					selectableOptionsCount: 1,
 				},
 			},
-			{ type: 'poll', extraNodes: [{ tag: 'meta', attrs: { polltype: 'creation' } }] },
+			{ extraNodes: [{ tag: 'meta', attrs: { polltype: 'creation' } }] },
 		)
 		expect(stanzas[1]!.attrs['type']).toBe('poll')
 		expect(kids(stanzas[1]!, 'meta')[0]!.attrs).toEqual({ polltype: 'creation' }) // the server answers 479 without it
@@ -624,6 +771,18 @@ describe('Sender: LID addressing', () => {
 		await expect(sender.sendText(unknownLid, 'hi')).rejects.toThrow(/no devices found/)
 	})
 
+	it('treats a message to our own LID as a self-chat, not "no devices found"', async () => {
+		// world: own account is PN 4915600000000 / LID 111111111111. The Message-Yourself chat addressed by
+		// LID must be recognised as self (both-forms test), else only own devices match, none are "other", and
+		// the send wrongly throws "no devices found" - exactly what a reply to `.p` typed from the own phone
+		// hit. The send now proceeds to session setup (which this minimal world lacks for the LID device), so
+		// the surviving error is about the missing session, NOT the old false device rejection.
+		const { sender } = await world()
+		await expect(sender.sendText('111111111111@lid', 'note to self')).rejects.toThrow(
+			/session with 111111111111/,
+		)
+	})
+
 	it("names the recipient's phone number (peer_recipient_pn) on a LID-addressed DM, when known", async () => {
 		const bobLid = '222222222222@lid'
 		const { sender, stanzas, lids } = await world()
@@ -767,6 +926,35 @@ describe('Sender: peer messages', () => {
 		)
 		expect(out['deviceSentMessage'].message.protocolMessage.type).toBe(7)
 	})
+
+	it('uses a caller-supplied id as the stanza id and refuses to reuse one', async () => {
+		const { sender, stanzas, phone } = await world()
+		const body = {
+			protocolMessage: {
+				type: 'PEER_DATA_OPERATION_REQUEST_MESSAGE',
+				peerDataOperationRequestMessage: {
+					peerDataOperationRequestType: 'FULL_HISTORY_SYNC_ON_DEMAND',
+					fullHistorySyncOnDemandRequest: { requestMetadata: { requestId: 'CALLER1' } },
+				},
+			},
+		}
+		expect(await sender.sendPeerMessage(body, 'CALLER1')).toBe('CALLER1')
+		expect(stanzas[0]!.attrs['id']).toBe('CALLER1')
+		const enc = kids(stanzas[0]!, 'enc')[0]!
+		const out = decodeMsg(
+			(await phone.cipher.decrypt('4915600000000', 23, 'pkmsg', enc.content as Uint8Array))
+				.plaintext,
+		)
+		expect(
+			out['deviceSentMessage'].message.protocolMessage.peerDataOperationRequestMessage
+				.fullHistorySyncOnDemandRequest.requestMetadata.requestId,
+		).toBe('CALLER1')
+		// The id keys the retry cache: a second request under it would overwrite what a retry must resend.
+		await expect(sender.sendPeerMessage(body, 'CALLER1')).rejects.toThrow(/already sent/)
+		expect(stanzas).toHaveLength(1)
+		// Without an id one is generated, as before.
+		expect(await sender.sendPeerMessage(body)).toMatch(/^3EB0/)
+	})
 })
 
 describe('Sender: peer message retries', () => {
@@ -869,5 +1057,215 @@ describe('Sender: event cards', () => {
 		await sender.sendText('4915611111111@s.whatsapp.net', 'hi')
 		expect(stanzas[0]!.attrs['type']).toBe('text')
 		expect(kids(stanzas[0]!, 'meta')).toHaveLength(0)
+	})
+
+	// What Client.sendEvent hands the sender: a bare top-level eventMessage, no view-once wrapper.
+	const bareCard = { eventMessage: { name: 'Party', isCanceled: false, isScheduleCall: false } }
+	const group = '120363000000000001@g.us'
+
+	for (const [label, to] of [
+		['1:1', '4915611111111@s.whatsapp.net'],
+		['group', group],
+	] as const) {
+		it(`classifies a bare top-level eventMessage as an event on the ${label} path`, async () => {
+			const { sender, stanzas } = await world()
+			await sender.sendMessage(to, bareCard)
+			expect(stanzas[0]!.attrs['type']).toBe('event')
+			expect(stanzas[0]!.attrs['edit']).toBeUndefined()
+			expect(kids(stanzas[0]!, 'meta').map((m) => m.attrs)).toEqual([{ event_type: 'creation' }])
+		})
+
+		it(`classifies view-once v2 and v2-extension event cards as events on the ${label} path`, async () => {
+			for (const wrapper of ['viewOnceMessageV2', 'viewOnceMessageV2Extension'] as const) {
+				const { sender, stanzas } = await world()
+				await sender.sendMessage(to, { [wrapper]: { message: bareCard } })
+				expect(stanzas[0]!.attrs['type']).toBe('event')
+				expect(kids(stanzas[0]!, 'meta').map((m) => m.attrs)).toEqual([{ event_type: 'creation' }])
+			}
+		})
+	}
+
+	it('sends the card as an event on the skmsg path of a split group send', async () => {
+		const { sender, stanzas } = await world()
+		await sender.sendSplitGroupMessage(group, {
+			message: bareCard,
+			selfMessage: bareCard,
+			wait: 0,
+			adminWait: 0,
+		})
+		const split = stanzas.at(-1)!
+		expect(split.attrs['type']).toBe('event')
+		expect(kids(split, 'meta').map((m) => m.attrs)).toEqual([{ event_type: 'creation' }])
+	})
+
+	// What Client.editEvent hands the sender: an EVENT_EDIT envelope and no stanza options at all.
+	const editEnvelope = (kind: 'EVENT_EDIT' | 'MESSAGE_EDIT' | 'POLL_EDIT' = 'EVENT_EDIT') =>
+		secretEncryptedMessage(
+			kind,
+			{ remoteJid: group, id: 'PARENT1' },
+			{ eventMessage: { name: 'Party 2' } },
+			{
+				parentSenderJid: '4915600000000@s.whatsapp.net',
+				modifierJid: '4915600000000@s.whatsapp.net',
+				secret: randomBytes(32),
+			},
+		)
+
+	for (const [label, to] of [
+		['1:1', '4915611111111@s.whatsapp.net'],
+		['group', group],
+	] as const) {
+		it(`derives type, edit="1" and a single edit meta from an EVENT_EDIT envelope (${label})`, async () => {
+			const { sender, stanzas } = await world()
+			await sender.sendMessage(to, editEnvelope())
+			const st = stanzas[0]!
+			expect(st.attrs['type']).toBe('event')
+			expect(st.attrs['edit']).toBe('1')
+			expect(kids(st, 'meta').map((m) => m.attrs)).toEqual([{ event_type: 'edit' }])
+		})
+
+		it(`keeps other secret-encrypted kinds as plain text without event metadata (${label})`, async () => {
+			for (const kind of ['MESSAGE_EDIT', 'POLL_EDIT'] as const) {
+				const { sender, stanzas } = await world()
+				await sender.sendMessage(to, editEnvelope(kind))
+				const st = stanzas[0]!
+				expect(st.attrs['type']).toBe('text')
+				expect(st.attrs['edit']).toBeUndefined()
+				expect(kids(st, 'meta')).toHaveLength(0)
+			}
+		})
+	}
+
+	it('lets a caller override the derived attrs and never doubles a caller-supplied event meta', async () => {
+		const { sender, stanzas } = await world()
+		await sender.sendMessage('4915611111111@s.whatsapp.net', editEnvelope(), {
+			stanzaAttrs: { type: 'event', edit: '1' },
+			extraNodes: [{ tag: 'meta', attrs: { event_type: 'edit' } }],
+		})
+		const st = stanzas[0]!
+		expect(st.attrs['type']).toBe('event')
+		expect(st.attrs['edit']).toBe('1')
+		expect(kids(st, 'meta').map((m) => m.attrs)).toEqual([{ event_type: 'edit' }])
+	})
+
+	describe('retry resend', () => {
+		const retryFor = (bob1: { jid: string; userNode: BinaryNode }, id: string): BinaryNode => {
+			const bundle = bob1.userNode.content as BinaryNode[]
+			return {
+				tag: 'receipt',
+				attrs: { from: bob1.jid, id, type: 'retry' },
+				content: [
+					{ tag: 'retry', attrs: { count: '2', id, v: '1', error: '1' } },
+					bundle.find((c) => c.tag === 'registration')!,
+					{
+						tag: 'keys',
+						attrs: {},
+						content: [
+							{ tag: 'type', attrs: {}, content: Buffer.from([5]) },
+							...bundle.filter((c) => c.tag !== 'registration'),
+							{ tag: 'device-identity', attrs: {}, content: new Uint8Array([1]) },
+						],
+					},
+				],
+			}
+		}
+
+		it('re-sends an event card with type="event" and the creation meta', async () => {
+			const { sender, stanzas, bob1 } = await world()
+			const id = await sender.sendMessage('4915611111111@s.whatsapp.net', bareCard)
+			expect(await sender.handleRetryReceipt(retryFor(bob1, id))).toBe(true)
+			const st = stanzas.at(-1)!
+			expect(st.attrs['type']).toBe('event')
+			expect(kids(st, 'meta').map((m) => m.attrs)).toEqual([{ event_type: 'creation' }])
+		})
+
+		it('re-sends an event edit with edit="1" and a single edit meta', async () => {
+			const { sender, stanzas, bob1 } = await world()
+			const id = await sender.sendMessage('4915611111111@s.whatsapp.net', editEnvelope())
+			expect(await sender.handleRetryReceipt(retryFor(bob1, id))).toBe(true)
+			const st = stanzas.at(-1)!
+			expect(st.attrs['type']).toBe('event')
+			expect(st.attrs['edit']).toBe('1')
+			expect(kids(st, 'meta').map((m) => m.attrs)).toEqual([{ event_type: 'edit' }])
+		})
+
+		it('does not double a meta the original send already carried in extraNodes', async () => {
+			const { sender, stanzas, bob1 } = await world()
+			const id = await sender.sendMessage('4915611111111@s.whatsapp.net', editEnvelope(), {
+				extraNodes: [{ tag: 'meta', attrs: { event_type: 'edit' } }],
+			})
+			expect(await sender.handleRetryReceipt(retryFor(bob1, id))).toBe(true)
+			expect(kids(stanzas.at(-1)!, 'meta')).toHaveLength(1)
+		})
+	})
+})
+
+describe('Sender: type attribute of wrapped content', () => {
+	const image = { imageMessage: { url: 'https://x', mimetype: 'image/jpeg' } }
+	const video = { videoMessage: { url: 'https://x', mimetype: 'video/mp4' } }
+	const doc = { documentMessage: { url: 'https://x', mimetype: 'application/pdf' } }
+	const sticker = { stickerMessage: { url: 'https://x', fileLength: 1 } }
+	const wrapped: [string, Record<string, unknown>][] = [
+		['viewOnceMessage', { viewOnceMessage: { message: image } }],
+		['viewOnceMessageV2', { viewOnceMessageV2: { message: image } }],
+		['viewOnceMessageV2Extension', { viewOnceMessageV2Extension: { message: video } }],
+		['ephemeralMessage', { ephemeralMessage: { message: doc } }],
+		['documentWithCaptionMessage', { documentWithCaptionMessage: { message: doc } }],
+		['spoilerMessage', { spoilerMessage: { message: image } }],
+		['groupMentionedMessage', { groupMentionedMessage: { message: video } }],
+		['editedMessage', { editedMessage: { message: image } }],
+		[
+			'ephemeral > viewOnceV2 > image',
+			{ ephemeralMessage: { message: { viewOnceMessageV2: { message: image } } } },
+		],
+		['lottieStickerMessage', { lottieStickerMessage: { message: sticker } }],
+		['audioStickerMessage', { audioStickerMessage: { message: sticker } }],
+		['questionMessage', { questionMessage: { message: image } }],
+	]
+
+	for (const [label, to] of [
+		['1:1', '4915611111111@s.whatsapp.net'],
+		['group', '120363000000000001@g.us'],
+	] as const) {
+		it.each(wrapped)(`sends %s as type=media on the ${label} path`, async (_name, message) => {
+			const { sender, stanzas } = await world()
+			await sender.sendMessage(to, message)
+			expect(stanzas[0]!.attrs['type']).toBe('media')
+		})
+
+		it(`leaves wrapped text and group-status wrappers as type=text on the ${label} path`, async () => {
+			// A group status is posted as type="text" on purpose, so its wrappers are not looked through.
+			for (const message of [
+				{ viewOnceMessage: { message: { conversation: 'hi' } } },
+				{ groupStatusMessageV2: { message: image } },
+				{ editedMessage: { message: { protocolMessage: { type: 'MESSAGE_EDIT' } } } },
+			]) {
+				const { sender, stanzas } = await world()
+				await sender.sendMessage(to, message)
+				expect(stanzas[0]!.attrs['type']).toBe('text')
+			}
+		})
+	}
+
+	it('classifies a wrapped image the same way on the skmsg path of a split group send', async () => {
+		const { sender, stanzas } = await world()
+		const message = { spoilerMessage: { message: image } }
+		await sender.sendSplitGroupMessage('120363000000000001@g.us', {
+			message,
+			selfMessage: message,
+			wait: 0,
+			adminWait: 0,
+		})
+		const split = stanzas.at(-1)!
+		expect(split.attrs['type']).toBe('media')
+		expect(kids(split, 'enc')[0]!.attrs['mediatype']).toBe('image')
+	})
+
+	it('classifies a view-once video note (ptv) as media', async () => {
+		const { sender, stanzas } = await world()
+		await sender.sendMessage('4915611111111@s.whatsapp.net', {
+			viewOnceMessageV2: { message: { ptvMessage: { url: 'https://x' } } },
+		})
+		expect(stanzas[0]!.attrs['type']).toBe('media')
 	})
 })

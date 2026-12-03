@@ -249,6 +249,20 @@ describe('account-wide and per-chat app-state actions', () => {
 		expect(act.lockChat(CHAT, true).mutation.index).toBe(JSON.stringify(['lock_chat', CHAT]))
 	})
 
+	it('toggles group history visibility', () => {
+		const on = act.groupHistoryToggle(CHAT, true)
+		expect(on.collection).toBe('regular_low')
+		expect(decode(on)['groupHistoryToggleAction']).toEqual({
+			groupHistoryToggleMode: 'GROUP_HISTORY_TOGGLE_MODE_ON',
+		})
+		expect(on.mutation.index).toBe(JSON.stringify(['group_history_toggle', CHAT]))
+
+		const off = act.groupHistoryToggle(CHAT, false)
+		expect(decode(off)['groupHistoryToggleAction']).toEqual({
+			groupHistoryToggleMode: 'GROUP_HISTORY_TOGGLE_MODE_OFF',
+		})
+	})
+
 	it('keeps the favourites as one list', () => {
 		const p = act.favorites([CHAT, '4915622222222@s.whatsapp.net'])
 		expect(decode(p)['favoritesAction']).toEqual({
@@ -280,5 +294,147 @@ describe('account-wide and per-chat app-state actions', () => {
 		expect(decode(act.reorderLabels([3, 1, 2]))['labelReorderingAction']).toEqual({
 			sortedLabelIds: [3, 1, 2],
 		})
+	})
+
+	it('makes a real chat list, not a legacy name/color label', () => {
+		// `type`/`isActive` are what the app looks at to tell a chat list from a legacy label, and no
+		// colour or order may be invented for it - the app assigns those itself.
+		expect(decode(act.customChatList('42', 'Work'))['labelEditAction']).toEqual({
+			name: 'Work',
+			deleted: false,
+			isActive: true,
+			type: 'CUSTOM',
+		})
+		expect(act.customChatList('42', 'Work').mutation.index).toBe(
+			JSON.stringify(['label_edit', '42']),
+		)
+	})
+
+	it('writes a label’s complete definition', () => {
+		// App state replaces the whole label on write, so every field has to reach the wire or it is
+		// dropped from the label. Before this, only name/color/predefinedId/deleted were ever sent.
+		const p = act.addLabel({
+			id: '7',
+			name: 'Leads',
+			color: 3,
+			predefinedId: 2,
+			orderIndex: 4,
+			isActive: true,
+			type: 'LEAD',
+			isImmutable: false,
+			muteEndTimeMs: 1800000000000,
+		})
+		const edit = decode(p)['labelEditAction'] as Record<string, unknown>
+		// `muteEndTimeMs` is an int64, so this decode helper hands it back as a protobufjs Long.
+		expect(String(edit['muteEndTimeMs'])).toBe('1800000000000')
+		expect({ ...edit, muteEndTimeMs: undefined }).toEqual({
+			name: 'Leads',
+			color: 3,
+			predefinedId: 2,
+			deleted: false,
+			orderIndex: 4,
+			isActive: true,
+			type: 'LEAD',
+			isImmutable: false,
+			muteEndTimeMs: undefined,
+		})
+		expect(p.collection).toBe('regular')
+		expect(p.mutation.version).toBe(3)
+		expect(p.mutation.index).toBe(JSON.stringify(['label_edit', '7']))
+	})
+
+	it('still writes a zero predefinedId', () => {
+		// This used to be a truthiness check, so predefined list 0 silently became a custom label.
+		expect(
+			decode(act.addLabel({ id: '5', name: 'Unread', predefinedId: 0 }))['labelEditAction'],
+		).toEqual({ name: 'Unread', predefinedId: 0, deleted: false })
+	})
+
+	it('still accepts the old string predefinedId and converts it to the int32 wire value', () => {
+		expect(
+			decode(act.addLabel({ id: '5', name: 'Unread', color: 1, predefinedId: '2' }))[
+				'labelEditAction'
+			],
+		).toEqual({ name: 'Unread', color: 1, predefinedId: 2, deleted: false })
+		// An empty string used to mean "not set".
+		expect(
+			decode(act.addLabel({ id: '5', name: 'Unread', predefinedId: '' }))['labelEditAction'],
+		).toEqual({ name: 'Unread', deleted: false })
+		expect(() => act.addLabel({ id: '5', name: 'X', predefinedId: 'abc' })).toThrow(/predefinedId/)
+	})
+
+	it('carries a delete through the legacy shape', () => {
+		expect(
+			decode(act.addLabel({ id: '9', name: 'Old', color: 2, deleted: true }))['labelEditAction'],
+		).toEqual({ name: 'Old', color: 2, deleted: true })
+	})
+
+	it('refuses a label it cannot encode', () => {
+		// protobufjs drops an unknown enum name instead of failing, so an unchecked typo would send a
+		// label with no type at all and read back as a legacy label.
+		expect(() => act.addLabel({ id: '5', name: 'Work', type: 'NOPE' as never })).toThrow(
+			/unknown label list type/,
+		)
+		expect(() => act.addLabel({ id: '', name: 'Work' })).toThrow(/id cannot be empty/)
+		expect(() => act.addLabel({ id: '5', name: '' })).toThrow(/name cannot be empty/)
+	})
+})
+
+describe('chat list public surface', () => {
+	it('exposes customChatList on Client and the list types from the package entry', async () => {
+		const { Client, MemoryAuthStore, CHAT_LIST_TYPES } = await import('../../../../src/index.js')
+		expect(CHAT_LIST_TYPES).toHaveLength(21)
+		expect(CHAT_LIST_TYPES[5]).toBe('CUSTOM')
+		// The facade methods are class fields, so they only exist on an instance.
+		const c = new Client({ auth: new MemoryAuthStore() } as never)
+		expect(typeof c.customChatList).toBe('function')
+	})
+})
+
+describe('batch chat labelling', () => {
+	const A = '4915600000000@s.whatsapp.net'
+	const B = '120363000000000001@g.us'
+
+	it('plans one label_jid mutation per change, all in the regular collection', () => {
+		const plans = act.labelChats([
+			{ jid: A, labelId: '1', labeled: true },
+			{ jid: B, labelId: '1', labeled: true },
+			{ jid: A, labelId: '2', labeled: false },
+		])
+		expect(plans.map((p) => p.collection)).toEqual(['regular', 'regular', 'regular'])
+		expect(plans.map((p) => JSON.parse(p.mutation.index))).toEqual([
+			['label_jid', '1', A],
+			['label_jid', '1', B],
+			['label_jid', '2', A],
+		])
+		expect(plans[2]!.mutation.valueObject).toEqual({ labelAssociationAction: { labeled: false } })
+		expect(act.labelChats([])).toEqual([])
+	})
+
+	it('rejects two changes for the same chat and label before anything is built', () => {
+		expect(() =>
+			act.labelChats([
+				{ jid: A, labelId: '1', labeled: true },
+				{ jid: A, labelId: '1', labeled: false },
+			]),
+		).toThrow(/duplicate label change/)
+	})
+
+	it('rejects a change without a chat or a label id', () => {
+		expect(() => act.labelChats([{ jid: '', labelId: '1', labeled: true }])).toThrow(/needs a chat/)
+		expect(() => act.labelChats([{ jid: A, labelId: '', labeled: true }])).toThrow(/needs a chat/)
+	})
+
+	it('Client.labelChats rejects (not throws) on a duplicate, and the label reads need a connection', async () => {
+		const { Client, MemoryAuthStore } = await import('../../../../src/index.js')
+		const c = new Client({ auth: new MemoryAuthStore() } as never)
+		await expect(
+			c.labelChats([
+				{ jid: A, labelId: '1', labeled: true },
+				{ jid: A, labelId: '1', labeled: true },
+			]),
+		).rejects.toThrow(/duplicate label change/)
+		expect(() => c.getChatLabels()).toThrow('not connected')
+		await expect(c.rebuildChatLabels()).rejects.toThrow('not connected')
 	})
 })

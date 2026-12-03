@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { initAuthCreds } from '../../src/auth/creds.js'
@@ -156,6 +156,8 @@ export async function world(
 		/** Gives bob's primary device a verifiable `<device-identity>`, so `assertSessions` can establish it
 		 * as bob's trust anchor for a later `keyIndexListForBob` check. */
 		bob0DeviceIdentity?: (identity: { publicKey: Uint8Array; privateKey: Uint8Array }) => Uint8Array
+		/** Raw text written to the sender-key memory file before the `Sender` is built (corrupt/legacy file tests). */
+		senderKeyMemoryFile?: string
 	} = {},
 ) {
 	const creds = initAuthCreds()
@@ -293,6 +295,8 @@ export async function world(
 			}
 		},
 	})
+	const memoryPath = join(dir, 'sk.json')
+	if (opts.senderKeyMemoryFile !== undefined) writeFileSync(memoryPath, opts.senderKeyMemoryFile)
 	const sender = new Sender({
 		creds,
 		storage,
@@ -300,9 +304,9 @@ export async function world(
 		cipher: createSignalCipher(storage),
 		receiver,
 		logger: new ProtocolLogger({ enabled: false }),
-		senderKeyMemoryPath: join(dir, 'sk.json'),
+		senderKeyMemoryPath: memoryPath,
 	})
-	return { sender, stanzas, phone, bob0, bob1, extra, creds, lids, storage }
+	return { sender, stanzas, phone, bob0, bob1, extra, creds, lids, storage, memoryPath }
 }
 
 export const decodeMsg = (plain: Uint8Array) =>

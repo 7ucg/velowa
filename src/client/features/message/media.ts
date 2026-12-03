@@ -15,18 +15,26 @@ import { normalizeMessageContent } from './content-type.js'
 export type MediaType = 'image' | 'video' | 'audio' | 'document' | 'sticker'
 /** Blobs the server hands out for sync (downloaded the same way, but never uploaded by us). */
 export type BlobType =
-	MediaType | 'md-app-state' | 'md-msg-hist' | 'sticker-pack' | 'sticker-pack-thumbnail'
+	| MediaType
+	| 'md-app-state'
+	| 'md-msg-hist'
+	| 'sticker-pack'
+	| 'sticker-pack-thumbnail'
+	| 'group-history'
 
-const HKDF_LABEL: Record<BlobType, string> = {
-	'md-app-state': 'App State',
-	'md-msg-hist': 'History',
-	'sticker-pack': 'Sticker Pack',
-	'sticker-pack-thumbnail': 'Sticker Pack Thumbnail',
-	image: 'Image',
-	video: 'Video',
-	audio: 'Audio',
-	document: 'Document',
-	sticker: 'Image',
+/** The complete HKDF info string per blob type. Group-history bundles use the bare literal "Group History"
+ * instead of the usual `WhatsApp <X> Keys` shape, which is why this holds whole strings, not label words. */
+const HKDF_INFO: Record<BlobType, string> = {
+	'md-app-state': 'WhatsApp App State Keys',
+	'md-msg-hist': 'WhatsApp History Keys',
+	'sticker-pack': 'WhatsApp Sticker Pack Keys',
+	'sticker-pack-thumbnail': 'WhatsApp Sticker Pack Thumbnail Keys',
+	'group-history': 'Group History',
+	image: 'WhatsApp Image Keys',
+	video: 'WhatsApp Video Keys',
+	audio: 'WhatsApp Audio Keys',
+	document: 'WhatsApp Document Keys',
+	sticker: 'WhatsApp Image Keys',
 }
 const UPLOAD_PATH: Record<MediaType, string> = {
 	image: '/mms/image',
@@ -49,17 +57,20 @@ export const MEDIA_HOST = 'mmg.whatsapp.net'
 const ORIGIN = 'https://web.whatsapp.com'
 const MAC_LENGTH = 10
 
+/** iv, AES key and HMAC key from a 32-byte media key and the verbatim HKDF info string. */
+export function mediaKeysForInfo(mediaKey: Uint8Array, info: string) {
+	const okm = Buffer.from(hkdfSync('sha256', mediaKey, Buffer.alloc(0), info, 112))
+	return { iv: okm.subarray(0, 16), cipherKey: okm.subarray(16, 48), macKey: okm.subarray(48, 80) }
+}
+
 /** iv, AES key and HMAC key from a 32-byte media key and the raw HKDF label word (e.g. "Image"). */
 export function mediaKeysForLabel(mediaKey: Uint8Array, label: string) {
-	const okm = Buffer.from(
-		hkdfSync('sha256', mediaKey, Buffer.alloc(0), `WhatsApp ${label} Keys`, 112),
-	)
-	return { iv: okm.subarray(0, 16), cipherKey: okm.subarray(16, 48), macKey: okm.subarray(48, 80) }
+	return mediaKeysForInfo(mediaKey, `WhatsApp ${label} Keys`)
 }
 
 /** iv, AES key and HMAC key from a 32-byte media key: HKDF-SHA256 -> 112 bytes. */
 export function mediaKeys(mediaKey: Uint8Array, type: BlobType) {
-	return mediaKeysForLabel(mediaKey, HKDF_LABEL[type])
+	return mediaKeysForInfo(mediaKey, HKDF_INFO[type])
 }
 
 export interface EncryptedMedia {
@@ -77,7 +88,16 @@ export function encryptMediaWithLabel(
 	label: string,
 	mediaKey: Buffer = randomBytes(32),
 ): EncryptedMedia {
-	const { iv, cipherKey, macKey } = mediaKeysForLabel(mediaKey, label)
+	return encryptMediaWithInfo(plain, `WhatsApp ${label} Keys`, mediaKey)
+}
+
+/** Encrypt media with a verbatim HKDF info string; the shared body behind every encrypt entry point. */
+export function encryptMediaWithInfo(
+	plain: Uint8Array,
+	info: string,
+	mediaKey: Buffer = randomBytes(32),
+): EncryptedMedia {
+	const { iv, cipherKey, macKey } = mediaKeysForInfo(mediaKey, info)
 	const cipher = createCipheriv('aes-256-cbc', cipherKey, iv)
 	const body = Buffer.concat([cipher.update(plain), cipher.final()])
 	const mac = createHmac('sha256', macKey).update(iv).update(body).digest().subarray(0, MAC_LENGTH)
@@ -96,7 +116,7 @@ export function encryptMedia(
 	type: BlobType,
 	mediaKey: Buffer = randomBytes(32),
 ): EncryptedMedia {
-	return encryptMediaWithLabel(plain, HKDF_LABEL[type], mediaKey)
+	return encryptMediaWithInfo(plain, HKDF_INFO[type], mediaKey)
 }
 
 /** Channel media is uploaded unencrypted; the upload token is the hash of the file itself. */
@@ -176,6 +196,10 @@ export function decryptMedia(
 	}
 	return plain
 }
+
+/** Whether a message announces the same 32 byte sha256 as both plaintext and ciphertext hash. */
+const sameSha256 = (a?: Uint8Array, b?: Uint8Array): boolean =>
+	!!a && !!b && a.length === 32 && b.length === 32 && timingSafeEqual(a, b)
 
 const timingSafeEqualSafe = (a: Uint8Array, b: Uint8Array): boolean =>
 	a.length === b.length && timingSafeEqual(a, b)
@@ -337,6 +361,12 @@ export interface MediaRef {
 	 * `thumbnailEncSha256`) - never inferred from `mediaKey` alone - that this blob was never encrypted.
 	 * Requires `fileSha256` or `fileEncSha256` to verify against; see `decryptMedia`. */
 	unencrypted?: boolean
+	/** This blob is a media-retry re-upload (see `markReuploaded`): the message's `fileEncSha256` describes
+	 * the EXPIRED upload, not these bytes, so the ciphertext digest check is skipped. Authenticity still
+	 * rests on the media-key HMAC and integrity on `fileSha256`, which is therefore mandatory (32 bytes) for
+	 * the skip to apply - without it the stale digest keeps being enforced rather than leaving the
+	 * download with no digest at all. Never combined with `unencrypted`, which skips the HMAC too. */
+	reupload?: boolean
 }
 
 /** Hard ceiling for any single download (the largest WhatsApp media is 2 GB; this client buffers in memory). */
@@ -420,9 +450,13 @@ export async function downloadMedia(
 	fetchImpl: Fetch = fetch,
 	extraHosts: string[] = [],
 ): Promise<Buffer> {
+	if (ref.reupload && ref.unencrypted)
+		throw new Error('a re-uploaded media blob is always encrypted, it cannot also be unencrypted')
 	const urls = safeMediaUrls(ref, extraHosts)
 	if (!urls.length)
 		throw new Error('media message has neither a usable directPath nor a WhatsApp https url')
+	// Only trade the ciphertext digest for the plaintext one when we really have the plaintext one.
+	const skipEncHash = !!ref.reupload && ref.fileSha256?.length === 32
 	// AES-CBC output is at most one block longer than the input, plus the 10-byte MAC.
 	const limit = Math.min(
 		MAX_DOWNLOAD_BYTES,
@@ -446,7 +480,7 @@ export async function downloadMedia(
 				}
 				return decryptMedia(await readCapped(res, limit), ref.mediaKey, type, {
 					...(ref.fileSha256 && { fileSha256: ref.fileSha256 }),
-					...(ref.fileEncSha256 && { fileEncSha256: ref.fileEncSha256 }),
+					...(ref.fileEncSha256 && !skipEncHash && { fileEncSha256: ref.fileEncSha256 }),
 					...(ref.unencrypted && { unencrypted: true }),
 				})
 			} catch (e) {
@@ -583,19 +617,57 @@ export function mediaMessage(
 	}
 }
 
+/** Non-proto key `markReuploaded` puts on a media field. protobufjs ignores undeclared keys when encoding,
+ * so it never reaches the wire, but it does show up in a JSON-serialized message object. */
+const REUPLOAD_MARKER = '_velowaReupload'
+
+/**
+ * A copy of `message` whose media field points at a media-retry re-upload and is marked so `mediaOf`
+ * yields `reupload: true`. Looks through FutureProofMessage wrappers (`.message`), like `mediaOf` does,
+ * copying only the objects on the path. Undefined if the message has no media field.
+ */
+export function markReuploaded(
+	message: Record<string, unknown>,
+	directPath: string,
+	url: string,
+): Record<string, unknown> | undefined {
+	const isObj = (v: unknown): v is Record<string, unknown> =>
+		typeof v === 'object' && v !== null && !(v instanceof Uint8Array)
+	const patch = (c: Record<string, unknown>, depth: number): Record<string, unknown> | undefined => {
+		const field = Object.keys(c).find((k) => isObj(c[k]) && 'mediaKey' in (c[k] as object))
+		if (field)
+			return { ...c, [field]: { ...(c[field] as object), directPath, url, [REUPLOAD_MARKER]: true } }
+		if (depth >= 5) return undefined
+		for (const k of Object.keys(c)) {
+			const inner = isObj(c[k]) ? c[k]['message'] : undefined
+			if (!isObj(inner)) continue
+			const patched = patch(inner, depth + 1)
+			if (patched) return { ...c, [k]: { ...(c[k] as object), message: patched } }
+		}
+		return undefined
+	}
+	return patch(message, 0)
+}
+
+/** Whether a blob type is one we upload ourselves (so it has an upload path and can be deleted). */
+export const isUploadableMedia = (t: BlobType): t is MediaType =>
+	t === 'image' || t === 'video' || t === 'audio' || t === 'document' || t === 'sticker'
+
 /** Which media field and type a received message carries, if any. */
 export function mediaOf(
 	message: Record<string, unknown>,
-): { type: MediaType; ref: MediaRef } | undefined {
+): { type: BlobType; ref: MediaRef } | undefined {
 	// Look through the FutureProofMessage wrappers (view-once, audio/lottie sticker, ...) so a received
 	// wrapped media message - an audio sticker above all - resolves to its inner downloadable payload.
 	const inner = normalizeMessageContent(message) ?? message
-	const map: [string, MediaType][] = [
+	const map: [string, BlobType][] = [
 		['imageMessage', 'image'],
 		['videoMessage', 'video'],
 		['audioMessage', 'audio'],
 		['documentMessage', 'document'],
 		['stickerMessage', 'sticker'],
+		// Download-only: a group's shared history is never uploaded by us, so it has no upload path.
+		['messageHistoryBundle', 'group-history'],
 	]
 	for (const [field, type] of map) {
 		const m = inner[field] as Record<string, unknown> | undefined
@@ -612,7 +684,15 @@ export function mediaOf(
 					url: m['url'] as string | undefined,
 					directPath: m['directPath'] as string | undefined,
 					...(m['fileLength'] !== undefined && { fileLength: Number(m['fileLength']) }),
+					// An unencrypted upload announces one sha256 twice. A mediaKey that came along cannot
+					// authenticate such a blob (there is no MAC), so decrypting it would always fail; the
+					// plaintext hash the sender committed to inside the E2EE payload still verifies it. The
+					// key stays in the ref on purpose: the media-retry path derives its request from it.
+					...(sameSha256(b(m['fileSha256']), b(m['fileEncSha256'])) && { unencrypted: true }),
 					mediaKey: b(m['mediaKey'])!,
+					// Set by `markReuploaded`. An unencrypted blob has no MAC to fall back on, so it never gets it.
+					...(m[REUPLOAD_MARKER] === true &&
+						!sameSha256(b(m['fileSha256']), b(m['fileEncSha256'])) && { reupload: true }),
 					...(b(m['fileSha256']) && { fileSha256: b(m['fileSha256'])! }),
 					...(b(m['fileEncSha256']) && { fileEncSha256: b(m['fileEncSha256'])! }),
 				},
@@ -640,6 +720,16 @@ export function thumbnailOf(message: Record<string, unknown>): MediaRef | undefi
 		const directPath = m?.['thumbnailDirectPath']
 		if (typeof directPath !== 'string') continue
 		const encSha256 = b(m!['thumbnailEncSha256'])
+		// Same signal as in `mediaOf`: identical plaintext and ciphertext hashes mean the thumbnail was
+		// stored in the clear, so a stray (or missing) mediaKey must not turn it into an encrypted one.
+		if (encSha256 && sameSha256(b(m!['thumbnailSha256']), encSha256))
+			return {
+				directPath,
+				mediaKey: new Uint8Array(0),
+				unencrypted: true,
+				fileSha256: b(m!['thumbnailSha256'])!,
+				fileEncSha256: encSha256,
+			}
 		if (!encSha256)
 			return {
 				directPath,

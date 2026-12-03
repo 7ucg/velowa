@@ -52,7 +52,12 @@ describe.skipIf(!haveFfmpeg)('call media from files', () => {
 		expect(v.fps).toBe(10)
 		expect(v.frames.length).toBeGreaterThan(15)
 		expect(v.frames.length).toBeLessThan(25)
-		const o = await resolveCallFiles({ videoFile: mp4 })
+		const o = await resolveCallFiles<{
+			videoFile: string
+			audioIn?: Int16Array
+			videoFrames?: Uint8Array[]
+			videoFps?: number
+		}>({ videoFile: mp4 })
 		expect(o.videoFrames?.length).toBeGreaterThan(20)
 		expect(o.audioIn?.length).toBeGreaterThan(16000)
 		expect(o.videoFps).toBe(15)

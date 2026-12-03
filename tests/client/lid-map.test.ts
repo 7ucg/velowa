@@ -1,7 +1,14 @@
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+
+vi.mock('node:fs', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('node:fs')>()
+	return { ...actual, writeFileSync: vi.fn(actual.writeFileSync) }
+})
+
+import { writeFileSync } from 'node:fs'
 import { LidMap } from '../../src/client/lid-map.js'
 
 describe('LidMap', () => {
@@ -27,6 +34,22 @@ describe('LidMap', () => {
 		expect(m.swap('99:7@lid')).toBe('4915@s.whatsapp.net')
 		expect(m.swap('48@s.whatsapp.net')).toBeUndefined() // no mapping known
 		expect(m.swap('120363@g.us')).toBeUndefined() // not a PN/LID server at all
+	})
+
+	it('learns many pairs with a single save', () => {
+		const path = join(mkdtempSync(join(tmpdir(), 'velowa-lid-')), 'lid-map.json')
+		const m = new LidMap(path)
+		const spy = vi.mocked(writeFileSync)
+		spy.mockClear()
+		const pairs = Array.from(
+			{ length: 50 },
+			(_, i) => [`49156000000${i}@s.whatsapp.net`, `1111111111${i}@lid`] as const,
+		)
+		expect(m.setMany([...pairs, pairs[0]!, ['a@g.us', 'b@lid']])).toBe(50)
+		expect(spy).toHaveBeenCalledTimes(1)
+		expect(m.setMany(pairs)).toBe(0) // nothing new: no write
+		expect(spy).toHaveBeenCalledTimes(1)
+		expect(new LidMap(path).resolve('491560000007@s.whatsapp.net')).toBe('11111111117@lid')
 	})
 
 	it('persists across instances', () => {

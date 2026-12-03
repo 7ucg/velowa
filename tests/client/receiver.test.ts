@@ -2,7 +2,7 @@ import { createCipheriv, createHash, createHmac, hkdfSync } from 'node:crypto'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { initAuthCreds } from '../../src/auth/creds.js'
 import { FileSignalStorage } from '../../src/auth/file-signal-storage.js'
 import type { BinaryNode } from '../../src/codec/index.js'
@@ -17,6 +17,7 @@ import { ProtocolLogger } from '../../src/logging/protocol-logger.js'
 import { encryptAddon } from '../../src/client/features/message/comment.js'
 import { encodeProto } from '../../src/client/proto.js'
 import {
+	ConnectionClosedError,
 	Receiver,
 	buildAck,
 	noteLidFromAttrs,
@@ -388,8 +389,8 @@ describe('Receiver: Meta AI msmsg', () => {
 		expect(sent.filter((n) => n.tag === 'receipt' && n.attrs['type'] === 'retry')).toHaveLength(0)
 	})
 
-	it('acks an msmsg whose original secret is unknown, without a retry', async () => {
-		const { receiver, sent, messages } = await setup()
+	it('nacks an msmsg whose original secret is unknown (495), without a retry, and reports it as unavailable', async () => {
+		const { receiver, sent, messages, unavailable, undecryptable } = await setup()
 		receiver.handle({
 			tag: 'message',
 			attrs: { from: 'g@g.us', participant: 'bot@bot', id: 'B1', type: 'reaction' },
@@ -398,10 +399,139 @@ describe('Receiver: Meta AI msmsg', () => {
 		await receiver.idle()
 		expect(messages).toHaveLength(0)
 		expect(sent.map((n) => n.tag)).toEqual(['ack'])
+		expect(sent[0]!.attrs['error']).toBe('495')
+		expect(undecryptable).toHaveLength(0)
+		expect(unavailable).toHaveLength(1)
+		expect(unavailable[0]).toMatchObject({
+			id: 'B1',
+			from: 'g@g.us',
+			participant: 'bot@bot',
+			reason: 'bot',
+			kind: 'reaction',
+		})
+	})
+
+	it('reports a bad authentication tag (known secret) as one unavailable bot reply', async () => {
+		const { receiver, sent, messages, unavailable, alice, creds } = await setup()
+		const secret = Buffer.alloc(32, 5)
+		const orig = await alice.encrypt(
+			'bob',
+			1,
+			pad(text('@meta ai hi', { messageContextInfo: { messageSecret: secret } })),
+		)
+		receiver.handle({
+			tag: 'message',
+			attrs: { from: 'alice:2@s.whatsapp.net', id: 'ORIG2', type: 'text' },
+			content: [{ tag: 'enc', attrs: { v: '2', type: orig.type }, content: orig.ciphertext }],
+		})
+		const bot = '867051314767696@bot'
+		const answer = encryptMsmsg(
+			Buffer.alloc(32, 6), // a different secret: the tag cannot verify
+			bot,
+			{ id: 'BOTMSG2', target: creds.me!.lid!.replace(/:\d+@/, '@') },
+			text('42'),
+		)
+		receiver.handle({
+			tag: 'message',
+			attrs: { from: bot, id: 'BOTMSG2', type: 'text' },
+			content: [
+				{ tag: 'meta', attrs: { target_id: 'ORIG2' } },
+				{ tag: 'enc', attrs: { v: '2', type: 'msmsg' }, content: answer },
+			],
+		})
+		await receiver.idle()
+		expect(messages.map((m) => m.message['conversation'])).toEqual(['@meta ai hi'])
+		expect(unavailable).toHaveLength(1)
+		expect(unavailable[0]).toMatchObject({ id: 'BOTMSG2', from: bot, reason: 'bot' })
+		expect(sent.filter((n) => n.tag === 'receipt' && n.attrs['type'] === 'retry')).toHaveLength(0)
+		const acks = sent.filter((n) => n.tag === 'ack')
+		expect(acks.find((n) => n.attrs['id'] === 'BOTMSG2')!.attrs['error']).toBe('495')
+		expect(acks.find((n) => n.attrs['id'] === 'ORIG2')!.attrs['error']).toBeUndefined()
+	})
+
+	it('emits one unavailable event for a stanza with two failing msmsg children', async () => {
+		const { receiver, sent, unavailable } = await setup()
+		receiver.handle({
+			tag: 'message',
+			attrs: { from: '867051314767696@bot', id: 'B2', type: 'text' },
+			content: [
+				{ tag: 'enc', attrs: { v: '2', type: 'msmsg' }, content: new Uint8Array(20) },
+				{ tag: 'enc', attrs: { v: '2', type: 'msmsg' }, content: new Uint8Array(24) },
+			],
+		})
+		await receiver.idle()
+		expect(unavailable).toHaveLength(1)
+		expect(unavailable[0]!.reason).toBe('bot')
+		expect(sent.filter((n) => n.tag === 'ack')).toHaveLength(1)
+	})
+
+	it('does not report a bot reply that opened', async () => {
+		const { receiver, unavailable, alice, creds } = await setup()
+		const secret = Buffer.alloc(32, 5)
+		const orig = await alice.encrypt(
+			'bob',
+			1,
+			pad(text('hi', { messageContextInfo: { messageSecret: secret } })),
+		)
+		receiver.handle({
+			tag: 'message',
+			attrs: { from: 'alice:2@s.whatsapp.net', id: 'ORIG3', type: 'text' },
+			content: [{ tag: 'enc', attrs: { v: '2', type: orig.type }, content: orig.ciphertext }],
+		})
+		const bot = '867051314767696@bot'
+		const answer = encryptMsmsg(
+			secret,
+			bot,
+			{ id: 'BOTMSG3', target: creds.me!.lid!.replace(/:\d+@/, '@') },
+			text('42'),
+		)
+		receiver.handle({
+			tag: 'message',
+			attrs: { from: bot, id: 'BOTMSG3', type: 'text' },
+			content: [
+				{ tag: 'meta', attrs: { target_id: 'ORIG3' } },
+				{ tag: 'enc', attrs: { v: '2', type: 'msmsg' }, content: answer },
+			],
+		})
+		await receiver.idle()
+		expect(unavailable).toHaveLength(0)
+	})
+
+	it('nacks an undecryptable msmsg of the Meta AI side chat (495) and surfaces nothing', async () => {
+		const { receiver, sent, messages, unavailable, undecryptable } = await setup()
+		receiver.handle({
+			tag: 'message',
+			attrs: { from: '2942131436135992@bot', id: 'S1', type: 'text' },
+			content: [{ tag: 'enc', attrs: { v: '2', type: 'msmsg' }, content: new Uint8Array(20) }],
+		})
+		await receiver.idle()
+		expect(messages).toHaveLength(0)
+		expect(unavailable).toHaveLength(0)
+		expect(undecryptable).toHaveLength(0)
+		expect(sent.filter((n) => n.tag === 'receipt')).toHaveLength(0)
+		expect(sent).toHaveLength(1)
+		expect(sent[0]).toMatchObject({ tag: 'ack', attrs: { id: 'S1', error: '495' } })
+	})
+
+	it('does not treat the side-chat bot as the chat when it is only a group participant', async () => {
+		const { receiver, unavailable } = await setup()
+		receiver.handle({
+			tag: 'message',
+			attrs: {
+				from: '120363000000000001@g.us',
+				participant: '2942131436135992@bot',
+				id: 'S2',
+				type: 'text',
+			},
+			content: [{ tag: 'enc', attrs: { v: '2', type: 'msmsg' }, content: new Uint8Array(20) }],
+		})
+		await receiver.idle()
+		expect(unavailable).toHaveLength(1)
+		expect(unavailable[0]!.reason).toBe('bot')
 	})
 
 	it('still retries a failed Signal envelope that sits next to an msmsg child', async () => {
-		const { receiver, sent } = await setup()
+		const { receiver, sent, unavailable } = await setup()
 		receiver.handle({
 			tag: 'message',
 			attrs: { from: 'carol:1@s.whatsapp.net', id: 'M9', type: 'text', t: '1' },
@@ -412,6 +542,9 @@ describe('Receiver: Meta AI msmsg', () => {
 		})
 		await receiver.idle()
 		expect(sent.some((n) => n.tag === 'receipt' && n.attrs['type'] === 'retry')).toBe(true)
+		// The Signal sibling stands for the message: no bot event, and the ack is a plain one (no 495).
+		expect(unavailable).toHaveLength(0)
+		expect(sent.find((n) => n.tag === 'ack')!.attrs['error']).toBeUndefined()
 	})
 })
 
@@ -598,6 +731,12 @@ describe('helpers', () => {
 				attrs: { id: 'n2', from: 'a@s.whatsapp.net', type: 'picture' },
 			}),
 		).toMatchObject({ attrs: { type: 'picture' } })
+	})
+
+	it('adds an error attribute to an ack only when one is given (nack)', () => {
+		const node = { tag: 'message', attrs: { id: 'm1', from: '4915600000000@s.whatsapp.net' } }
+		expect(buildAck(node).attrs['error']).toBeUndefined()
+		expect(buildAck(node, undefined, 495).attrs['error']).toBe('495')
 	})
 
 	it('omits participant on a receipt ack when it only duplicates from, but keeps it otherwise', () => {
@@ -830,6 +969,257 @@ describe('Receiver: app-state key shares', () => {
 
 	it('drops keys shared by anyone else', async () => {
 		expect(await shareFrom('4915699999999@s.whatsapp.net')).toHaveLength(0)
+	})
+})
+
+describe('Receiver: LID migration mapping sync', () => {
+	type Mapping = { pn: number; assignedLid: number; latestLid?: number }
+	const payload = (mappings: Mapping[]) =>
+		Buffer.from(encodeProto('LIDMigrationMappingSyncPayload', { pnToLidMappings: mappings }))
+
+	async function pushFrom(
+		authorJid: string,
+		encoded: Buffer,
+		category: string | undefined = 'peer',
+	) {
+		const lids = new LidMap()
+		const w = await setup()
+		const body = text('', {
+			protocolMessage: {
+				type: 'LID_MIGRATION_MAPPING_SYNC',
+				lidMigrationMappingSyncMessage: { encodedMappingPayload: encoded },
+			},
+		})
+		const enc = await w.alice.encrypt('bob', 1, pad(body))
+		const r = new Receiver({
+			creds: w.creds,
+			saveCreds() {},
+			lids,
+			storage: w.storage,
+			cipher: createSignalCipher(w.storage),
+			logger: new ProtocolLogger({ enabled: false }),
+			send: () => {},
+		})
+		r.handle({
+			tag: 'message',
+			attrs: { from: authorJid, id: 'L1', type: 'text', ...(category && { category }) },
+			content: [{ tag: 'enc', attrs: { v: '2', type: enc.type }, content: enc.ciphertext }],
+		})
+		await r.idle()
+		return lids
+	}
+
+	const PRIMARY = '48699911223344@lid'
+
+	it('learns the pairs the primary pushes', async () => {
+		const lids = await pushFrom(
+			PRIMARY,
+			payload([{ pn: 4915600000000, assignedLid: 111111111111 }]),
+		)
+		expect(lids.lidUser('4915600000000')).toBe('111111111111')
+		expect(lids.pnUser('111111111111')).toBe('4915600000000')
+	})
+
+	it('prefers latestLid, and falls back to assignedLid when it is 0 or absent', async () => {
+		const lids = await pushFrom(
+			PRIMARY,
+			payload([
+				{ pn: 4915600000001, assignedLid: 111111111111, latestLid: 222222222222 },
+				{ pn: 4915600000002, assignedLid: 333333333333, latestLid: 0 },
+				{ pn: 4915600000003, assignedLid: 444444444444 },
+			]),
+		)
+		expect(lids.lidUser('4915600000001')).toBe('222222222222')
+		expect(lids.lidUser('4915600000002')).toBe('333333333333')
+		expect(lids.lidUser('4915600000003')).toBe('444444444444')
+	})
+
+	it('skips entries with a zero phone number or no usable LID', async () => {
+		const lids = await pushFrom(
+			PRIMARY,
+			payload([
+				{ pn: 0, assignedLid: 111111111111 },
+				{ pn: 4915600000001, assignedLid: 0 },
+				{ pn: 4915600000002, assignedLid: 333333333333 },
+			]),
+		)
+		expect(lids.lidUser('4915600000001')).toBeUndefined()
+		expect(lids.pnUser('111111111111')).toBeUndefined()
+		expect(lids.lidUser('4915600000002')).toBe('333333333333')
+	})
+
+	it('ignores pushes from a linked device of ours, other accounts, or non-peer stanzas', async () => {
+		const p = payload([{ pn: 4915600000000, assignedLid: 111111111111 }])
+		expect((await pushFrom('48699911223344:2@lid', p)).lidUser('4915600000000')).toBeUndefined()
+		expect(
+			(await pushFrom('4915699999999@s.whatsapp.net', p)).lidUser('4915600000000'),
+		).toBeUndefined()
+		expect((await pushFrom(PRIMARY, p, '')).lidUser('4915600000000')).toBeUndefined()
+	})
+
+	it('hands the whole push to the map in one batch, so it is saved once', async () => {
+		const setMany = vi.spyOn(LidMap.prototype, 'setMany')
+		const set = vi.spyOn(LidMap.prototype, 'set')
+		try {
+			await pushFrom(
+				PRIMARY,
+				payload([
+					{ pn: 4915600000001, assignedLid: 111111111111 },
+					{ pn: 4915600000002, assignedLid: 222222222222 },
+					{ pn: 4915600000003, assignedLid: 333333333333 },
+				]),
+			)
+			expect(setMany).toHaveBeenCalledTimes(1)
+			expect(setMany.mock.calls[0]![0]).toHaveLength(3)
+			expect(set).not.toHaveBeenCalled()
+		} finally {
+			setMany.mockRestore()
+			set.mockRestore()
+		}
+	})
+
+	it('survives a payload that is not valid protobuf', async () => {
+		const lids = await pushFrom(PRIMARY, Buffer.from([0xff, 0xff, 0xff]))
+		expect(lids.lidUser('4915600000000')).toBeUndefined()
+	})
+})
+
+describe('Receiver: peer-data answers', () => {
+	type Answer = { requestId?: string; stanzaId?: string; responseCode?: string }
+	const resendBytes = Buffer.from([7, 7, 7])
+	const fullAnswer = (code: number, requestId = 'REQ1') => ({
+		fullHistorySyncOnDemandRequestResponse: { requestMetadata: { requestId }, responseCode: code },
+	})
+
+	async function answerFrom(
+		authorJid: string,
+		response: Record<string, unknown>,
+		{ category = 'peer', hooks = 'both' }: { category?: string; hooks?: 'both' | 'full' } = {},
+	) {
+		const full: Answer[] = []
+		const resent: Uint8Array[] = []
+		const w = await setup()
+		const body = text('', {
+			protocolMessage: {
+				type: 'PEER_DATA_OPERATION_REQUEST_RESPONSE_MESSAGE',
+				peerDataOperationRequestResponseMessage: { stanzaId: 'REQ1', ...response },
+			},
+		})
+		const enc = await w.alice.encrypt('bob', 1, pad(body))
+		const r = new Receiver({
+			creds: w.creds,
+			saveCreds() {},
+			lids: new LidMap(),
+			storage: w.storage,
+			cipher: createSignalCipher(w.storage),
+			logger: new ProtocolLogger({ enabled: false }),
+			send: () => {},
+			onFullHistorySyncResponse: (a) => full.push(a),
+			...(hooks === 'both' && { onResentMessage: (b: Uint8Array) => resent.push(b) }),
+		})
+		r.handle({
+			tag: 'message',
+			attrs: { from: authorJid, id: 'P1', type: 'text', category },
+			content: [{ tag: 'enc', attrs: { v: '2', type: enc.type }, content: enc.ciphertext }],
+		})
+		await r.idle()
+		return { full, resent }
+	}
+
+	it('routes a full-history answer to its own callback with the response code as a name', async () => {
+		const { full, resent } = await answerFrom('48699911223344@lid', {
+			peerDataOperationRequestType: 'FULL_HISTORY_SYNC_ON_DEMAND',
+			peerDataOperationResult: [fullAnswer(2)],
+		})
+		expect(full).toEqual([
+			{ requestId: 'REQ1', stanzaId: 'REQ1', responseCode: 'DECLINED_SHARING_HISTORY' },
+		])
+		expect(resent).toEqual([])
+	})
+
+	it('names every response code and survives a code it does not know', async () => {
+		const names = [
+			'REQUEST_SUCCESS',
+			'REQUEST_TIME_EXPIRED',
+			'DECLINED_SHARING_HISTORY',
+			'GENERIC_ERROR',
+			'ERROR_REQUEST_ON_NON_SMB_PRIMARY',
+			'ERROR_HOSTED_DEVICE_NOT_CONNECTED',
+			'ERROR_HOSTED_DEVICE_LOGIN_TIME_NOT_SET',
+			'ERROR_MULTI_PROVIDER_NOT_CONFIGURED',
+		]
+		for (const [code, name] of names.entries()) {
+			const { full } = await answerFrom('48699911223344@lid', {
+				peerDataOperationRequestType: 'FULL_HISTORY_SYNC_ON_DEMAND',
+				peerDataOperationResult: [fullAnswer(code)],
+			})
+			expect(full[0]!.responseCode).toBe(name)
+		}
+		const { full } = await answerFrom('48699911223344@lid', {
+			peerDataOperationRequestType: 'FULL_HISTORY_SYNC_ON_DEMAND',
+			peerDataOperationResult: [fullAnswer(99)],
+		})
+		expect(full[0]!.responseCode).toBe('UNKNOWN')
+	})
+
+	it('delivers the answer even when no resend callback is set', async () => {
+		const { full } = await answerFrom(
+			'48699911223344@lid',
+			{
+				peerDataOperationRequestType: 'FULL_HISTORY_SYNC_ON_DEMAND',
+				peerDataOperationResult: [fullAnswer(0)],
+			},
+			{ hooks: 'full' },
+		)
+		expect(full).toHaveLength(1)
+	})
+
+	it('rejects an answer from a linked device of ours (not device 0), a stranger or a non-peer stanza', async () => {
+		const response = {
+			peerDataOperationRequestType: 'FULL_HISTORY_SYNC_ON_DEMAND',
+			peerDataOperationResult: [fullAnswer(0)],
+		}
+		expect((await answerFrom('48699911223344:5@lid', response)).full).toEqual([])
+		expect((await answerFrom('4915699999999@s.whatsapp.net', response)).full).toEqual([])
+		expect((await answerFrom('48699911223344@lid', response, { category: '' })).full).toEqual([])
+	})
+
+	it('keeps the placeholder resend path: typed 4 and untyped answers resend, never emit a full-history answer', async () => {
+		const resend = {
+			peerDataOperationResult: [
+				{ placeholderMessageResendResponse: { webMessageInfoBytes: resendBytes } },
+			],
+		}
+		const typed = await answerFrom('48699911223344@lid', {
+			peerDataOperationRequestType: 'PLACEHOLDER_MESSAGE_RESEND',
+			...resend,
+		})
+		expect(typed.resent).toHaveLength(1)
+		expect(typed.full).toEqual([])
+		const untyped = await answerFrom('48699911223344@lid', resend)
+		expect(untyped.resent).toHaveLength(1)
+		expect(untyped.full).toEqual([])
+	})
+
+	it('does not hand a full-history answer to the resend path, nor a resend answer to the full-history one', async () => {
+		const { resent, full } = await answerFrom('48699911223344@lid', {
+			peerDataOperationRequestType: 'PLACEHOLDER_MESSAGE_RESEND',
+			peerDataOperationResult: [fullAnswer(0)],
+		})
+		expect(full).toEqual([])
+		expect(resent).toEqual([])
+	})
+
+	it('ignores answers typed as something else', async () => {
+		const { full, resent } = await answerFrom('48699911223344@lid', {
+			peerDataOperationRequestType: 'HISTORY_SYNC_ON_DEMAND',
+			peerDataOperationResult: [
+				fullAnswer(0),
+				{ placeholderMessageResendResponse: { webMessageInfoBytes: resendBytes } },
+			],
+		})
+		expect(full).toEqual([])
+		expect(resent).toEqual([])
 	})
 })
 
@@ -1532,5 +1922,45 @@ describe('Receiver: two peers using the same poll id', () => {
 		})
 		await receiver.idle()
 		expect(messages[2]!.message['pollVote']).toMatchObject({ pollId: id, options: ['a2'] })
+	})
+})
+
+describe('Receiver: connection closed with requests in flight', () => {
+	it('failPending rejects iq, message-ack and call-ack waiters with the typed error', async () => {
+		const { receiver, sent } = await setup()
+		const iq = receiver.request({ tag: 'iq', attrs: { id: 'Q1', type: 'get' } })
+		const ack = receiver.sendAndWaitAck({ tag: 'message', attrs: { id: 'M1' } })
+		const call = receiver.sendCallAndWait({ tag: 'call', attrs: { id: 'C1' } })
+		const outcomes = Promise.allSettled([iq, ack, call])
+		expect(sent.map((n) => n.attrs['id'])).toEqual(['Q1', 'M1', 'C1'])
+		receiver.failPending()
+		for (const o of await outcomes) {
+			expect(o.status).toBe('rejected')
+			expect((o as PromiseRejectedResult).reason).toBeInstanceOf(ConnectionClosedError)
+		}
+	})
+
+	it('clears the timers and forgets the ids: a late answer is not handled, a new request works', async () => {
+		vi.useFakeTimers()
+		try {
+			const { receiver } = await setup()
+			const first = receiver.request({ tag: 'iq', attrs: { id: 'Q2', type: 'get' } })
+			const settled = first.catch((e: unknown) => e)
+			receiver.failPending(new ConnectionClosedError('gone'))
+			expect(await settled).toMatchObject({ name: 'ConnectionClosedError', message: 'gone' })
+			// the 20s timeout must not fire a second rejection or leave a timer behind
+			expect(vi.getTimerCount()).toBe(0)
+			expect(receiver.handle({ tag: 'iq', attrs: { type: 'result', id: 'Q2' } })).toBe(false)
+			const next = receiver.request({ tag: 'iq', attrs: { id: 'Q3', type: 'get' } })
+			expect(receiver.handle({ tag: 'iq', attrs: { type: 'result', id: 'Q3' } })).toBe(true)
+			await expect(next).resolves.toMatchObject({ attrs: { id: 'Q3' } })
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
+	it('failPending with nothing pending is a no-op', async () => {
+		const { receiver } = await setup()
+		expect(() => receiver.failPending()).not.toThrow()
 	})
 })

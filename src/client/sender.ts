@@ -15,6 +15,7 @@ import {
 } from './adv.js'
 import { encodeProto } from './proto.js'
 import { computeCsToken, type TcTokens } from './features/contact/tctoken.js'
+import { eventKind, unwrapForSend } from './features/message/content-type.js'
 import type { LidMap } from './lid-map.js'
 import type { Receiver } from './receiver.js'
 import { reportingNode } from './reporting.js'
@@ -181,12 +182,12 @@ export class Sender {
 	readonly #resendBuckets = new Map<string, { tokens: number; last: number }>()
 	/** `group|senderKeyId` -> the devices that already got that sender key (keyed by the key's owner: see #groupStanza). */
 	readonly #memory: Record<string, string[]>
+	/** Bumped whenever a group's sender key is thrown away (split send): a normal send that was staged before
+	 * that must not commit its "who has our key" entry afterwards, it would describe a key that no longer exists. */
+	readonly #memoryGen = new Map<string, number>()
 
 	constructor(private readonly d: SenderDeps) {
-		this.#memory =
-			d.senderKeyMemoryPath && existsSync(d.senderKeyMemoryPath)
-				? JSON.parse(readFileSync(d.senderKeyMemoryPath, 'utf8'))
-				: {}
+		this.#memory = this.#loadMemory()
 	}
 
 	/** Send plain text to a user or group JID. Returns the message id. */
@@ -239,12 +240,18 @@ export class Sender {
 		}
 		this.#remember(id, to, withSecret)
 		this.d.onSent?.(id, to, withSecret)
-		const stanza =
-			to.endsWith('@g.us') || to === 'status@broadcast'
-				? await this.#groupStanza(id, to, withSecret, opts)
-				: await this.#directStanza(id, to, withSecret, opts)
+		let commitMemory: (() => void) | undefined
+		let stanza: BinaryNode
+		if (to.endsWith('@g.us') || to === 'status@broadcast') {
+			;({ stanza, commit: commitMemory } = await this.#groupStanza(id, to, withSecret, opts))
+		} else {
+			stanza = await this.#directStanza(id, to, withSecret, opts)
+		}
 		this.d.logger.event('send.message', { id, to })
 		await this.d.receiver.sendAndWaitAck(stanza)
+		// Only an acked send proves the server took the sender-key distribution; a failed one must leave the
+		// memory alone or every retry would leave out the key for devices that never got it.
+		commitMemory?.()
 		if (!to.endsWith('@g.us') && to !== 'status@broadcast' && !message['protocolMessage'])
 			this.d.tc?.issueTo(this.d.lids.resolve(to), (n) => this.d.receiver.request(n))
 		this.d.logger.event('send.acked', { id, to })
@@ -296,38 +303,9 @@ export class Sender {
 			return `${decoded.user}@${decoded.server}`
 		}
 
-		const unwrapMessage = (message: Record<string, unknown>): Record<string, unknown> => {
-			let inner: Record<string, unknown> | undefined = message
-			const wrappers = [
-				'ephemeralMessage',
-				'viewOnceMessage',
-				'viewOnceMessageV2',
-				'viewOnceMessageV2Extension',
-				'documentWithCaptionMessage',
-				'deviceSentMessage',
-				'associatedChildMessage',
-				// Sticker wrappers carry an inner `stickerMessage`; without unwrapping them here the
-				// classifier would miss it and the stanza goes out as text / media-without-mediatype,
-				// the shape the server drops.
-				'lottieStickerMessage',
-				'audioStickerMessage',
-			] as const
-
-			while (inner && typeof inner === 'object') {
-				let unwrapped = false
-				for (const key of wrappers) {
-					const container = inner[key] as { message?: Record<string, unknown> } | undefined
-					if (container?.message && typeof container.message === 'object') {
-						inner = container.message
-						unwrapped = true
-						break
-					}
-				}
-				if (!unwrapped) break
-			}
-
-			return inner ?? message
-		}
+		// The same wrapper set `messageType` looks through, so the skmsg path and the per-device paths
+		// classify one message identically.
+		const unwrapMessage = unwrapSentContent
 
 		const getMediaType = (message: Record<string, unknown>): string => {
 			const msg = unwrapMessage(message)
@@ -367,7 +345,7 @@ export class Sender {
 			) {
 				return 'poll'
 			}
-			if (msg['eventMessage']) return 'event'
+			if (eventKind(msg)) return 'event'
 			return 'text'
 		}
 
@@ -380,15 +358,12 @@ export class Sender {
 
 		const resetSenderKey = async (senderJid: string): Promise<void> => {
 			const senderKeyId = signalAddressString(senderJid)
-			const memoryKey = `${jid}|${senderKeyId}`
 			const storage = this.d.storage
 			if (!('removeSenderKey' in storage) || typeof storage.removeSenderKey !== 'function') {
 				throw new Error('sendSplitGroupMessage requires SignalStorage.removeSenderKey')
 			}
 			await storage.removeSenderKey(`${jid}::${senderKeyId}`)
-			delete this.#memory[jid]
-			delete this.#memory[memoryKey]
-			this.#saveMemory()
+			this.#forgetGroupKeys(jid)
 		}
 
 		const sendValidSkmsg = async (
@@ -478,18 +453,15 @@ export class Sender {
 			const reporting = this.#reporting(msgId, senderJid, jid, contentMessage)
 			if (reporting) content.push(reporting)
 
-			if (msgType === 'event' && !options.stanzaAttrs?.['edit']) {
-				content.push({ tag: 'meta', attrs: { event_type: 'creation' } })
-			}
+			const eventMeta = eventMetaNode(unwrapMessage(contentMessage), additionalNodes)
+			if (eventMeta) content.push(eventMeta)
 
 			if (additionalNodes.length) {
 				content.push(...additionalNodes)
 			}
 
-			const memoryKey = `${jid}|${senderKeyId}`
-			this.#memory[memoryKey] = [...new Set(targetJids)]
-			this.#saveMemory()
-
+			// No "who has our key" entry is written here: each audience gets its own fresh key, and only the last
+			// one stays local, so no per-device record could be true for the next normal send (see the cleanup below).
 			const phash = participantHash([...new Set([...targetJids, senderJid])])
 
 			await receiver.sendAndWaitAck({
@@ -498,6 +470,7 @@ export class Sender {
 					id: msgId,
 					to: jid,
 					type: msgType,
+					...eventEditAttrs(unwrapMessage(contentMessage)),
 					addressing_mode: addressingMode,
 					phash,
 					...additionalAttributes,
@@ -577,11 +550,18 @@ export class Sender {
 			pmode2,
 		})
 
-		await sleep(waitMs)
-		await sendValidSkmsg(selfMessage, nonAdminMsgId, addressingMode, senderJid, nonAdminJids)
-		if (contentMessage) {
-			await sleep(adminWaitMs)
-			await sendValidSkmsg(contentMessage, adminMsgId, addressingMode, senderJid, adminJids)
+		try {
+			await sleep(waitMs)
+			await sendValidSkmsg(selfMessage, nonAdminMsgId, addressingMode, senderJid, nonAdminJids)
+			if (contentMessage) {
+				await sleep(adminWaitMs)
+				await sendValidSkmsg(contentMessage, adminMsgId, addressingMode, senderJid, adminJids)
+			}
+		} finally {
+			// The local sender key is now the last audience's one (or, after a failure, somewhere in between), and
+			// the other audience holds a key we no longer have. Forgetting who "has our key" makes the next normal
+			// send hand the current key to every device; a stale entry would make it skip devices that cannot decrypt.
+			this.#forgetGroupKeys(jid)
 		}
 
 		logger.event('send.acked', { id: msgId, to: jid })
@@ -658,12 +638,14 @@ export class Sender {
 	/**
 	 * Send a "peer" message to our own primary phone (device 0): app-state key requests and similar
 	 * device-to-device traffic. Wrapped as a deviceSentMessage like every message to our own devices.
+	 * `requestedId` lets a request carry its own stanza id inside its payload (the phone echoes it in the answer).
 	 */
-	async sendPeerMessage(message: Record<string, unknown>): Promise<string> {
+	async sendPeerMessage(message: Record<string, unknown>, requestedId?: string): Promise<string> {
 		const { creds, logger } = this.d
 		if (!creds.me) throw new Error('not paired')
+		const id = requestedId ?? generateMessageId(creds.me.id)
 		const meBare = `${jidDecode(creds.me.id).user}@${S_WHATSAPP_NET}`
-		const id = generateMessageId(creds.me.id)
+		if (this.#sent.has(id)) throw new Error(`message id ${id} was already sent`)
 		this.#sent.set(id, {
 			to: meBare,
 			message,
@@ -818,6 +800,7 @@ export class Sender {
 		const attrs: Record<string, string> = {
 			id,
 			type: messageType(cached.message),
+			...eventEditAttrs(cached.message),
 			...cached.stanzaAttrs,
 		}
 		if (isGroup) {
@@ -837,6 +820,9 @@ export class Sender {
 		]
 		if (creds.account) content.push({ tag: 'device-identity', attrs: {}, content: creds.account })
 		if (cached.to.endsWith('@s.whatsapp.net')) content.push({ tag: 'bot', attrs: { biz_bot: '1' } })
+		// A resent event card or event edit needs the same <meta> as the first send, or the app drops it.
+		const eventMeta = eventMetaNode(cached.message, cached.extraNodes)
+		if (eventMeta) content.push(eventMeta)
 		content.push(...(cached.extraNodes ?? []))
 		await this.d.receiver.sendAndWaitAck({ tag: 'message', attrs, content })
 		logger.event('retry.resent', { id, target, count })
@@ -1055,8 +1041,12 @@ export class Sender {
 		const { creds } = this.d
 		const meUser = jidDecode(creds.me!.id).user
 		const ownBare = `${meUser}@${S_WHATSAPP_NET}`
-		const selfChat = jidDecode(to).user === meUser
 		const toUser = jidDecode(to).user
+		// Our own account is reachable under both its phone-number user and its LID user; a self-chat (message
+		// to ourselves) addressed by LID must be recognised too, the same both-forms test `mineOf` uses - else
+		// a reply to the Message-Yourself chat finds only own devices, none "other", and wrongly throws.
+		const meLidUser = creds.me?.lid ? jidDecode(creds.me.lid).user : undefined
+		const selfChat = toUser === meUser || (!!meLidUser && toUser === meLidUser)
 		const mineOf = (ds: DeviceTarget[]) =>
 			ds.filter(
 				(d) => d.user === meUser || d.user === (creds.me?.lid ? jidDecode(creds.me.lid).user : '#'),
@@ -1159,10 +1149,10 @@ export class Sender {
 			message,
 		)
 		if (reporting) content.push(reporting)
-		// An event card's own creation needs this child or the WhatsApp app never renders it; editing
-		// one needs a different meta (event_type="edit") that client.editEvent already supplies itself.
-		if (messageType(message) === 'event' && !opts.stanzaAttrs?.['edit'])
-			content.push({ tag: 'meta', attrs: { event_type: 'creation' } })
+		// An event card (or an edit of one) needs its <meta event_type> child or the WhatsApp app never
+		// renders it; a caller's own meta in extraNodes wins.
+		const eventMeta = eventMetaNode(message, opts.extraNodes)
+		if (eventMeta) content.push(eventMeta)
 		// WA Web marks 1:1 sends to phone-number JIDs with <bot biz_bot="1"/>.
 		if (to.endsWith('@s.whatsapp.net')) content.push({ tag: 'bot', attrs: { biz_bot: '1' } })
 		const tc = this.#tcToken(to)
@@ -1182,6 +1172,7 @@ export class Sender {
 				id,
 				to,
 				type: messageType(message),
+				...eventEditAttrs(message),
 				...(peerRecipientPn && { peer_recipient_pn: `${peerRecipientPn}@${S_WHATSAPP_NET}` }),
 				...(opts.devices && !selfChat && { device_fanout: 'false' }),
 				...opts.stanzaAttrs,
@@ -1250,7 +1241,7 @@ export class Sender {
 		group: string,
 		message: Record<string, unknown>,
 		opts: SendOptions,
-	): Promise<BinaryNode> {
+	): Promise<{ stanza: BinaryNode; commit: () => void }> {
 		const { creds } = this.d
 		const isStatus = group === 'status@broadcast'
 		if (isStatus && !opts.statusRecipients?.length)
@@ -1302,11 +1293,18 @@ export class Sender {
 						},
 					],
 				})
-				known.add(t.jid)
 			}
+		}
+		const gen = this.#memoryGen.get(group) ?? 0
+		// Staged here, applied by the caller once the server acked the stanza. It adds to the entry as it is
+		// then (a concurrent send may have committed meanwhile) instead of overwriting it with a stale copy.
+		const commit = (): void => {
+			if (!fresh.length || (this.#memoryGen.get(group) ?? 0) !== gen) return
 			for (const k of Object.keys(this.#memory))
 				if (k === group || (k.startsWith(`${group}|`) && k !== memoryKey)) delete this.#memory[k] // entries of older keys
-			this.#memory[memoryKey] = [...known]
+			this.#memory[memoryKey] = [
+				...new Set([...(this.#memory[memoryKey] ?? []), ...fresh.map((d) => d.jid)]),
+			]
 			this.#saveMemory()
 		}
 		if (isStatus) {
@@ -1339,10 +1337,10 @@ export class Sender {
 				tag: 'meta',
 				attrs: { status_setting: opts.statusPrivacy ?? 'contacts', session_scope: 'status' },
 			})
-		// An event card's own creation needs this child or the WhatsApp app never renders it; editing
-		// one needs a different meta (event_type="edit") that client.editEvent already supplies itself.
-		if (messageType(message) === 'event' && !opts.stanzaAttrs?.['edit'])
-			content.push({ tag: 'meta', attrs: { event_type: 'creation' } })
+		// An event card (or an edit of one) needs its <meta event_type> child or the WhatsApp app never
+		// renders it; a caller's own meta in extraNodes wins.
+		const eventMeta = eventMetaNode(message, opts.extraNodes)
+		if (eventMeta) content.push(eventMeta)
 		content.push(...(opts.extraNodes ?? []))
 		// Every group send (distribution or not) carries a phash over its recipient devices plus our own
 		// sending device, so the server can tell us our device list went stale; a status send never does
@@ -1351,15 +1349,19 @@ export class Sender {
 			? undefined
 			: participantHash([...new Set([...devices.map((d) => d.jid), senderId])])
 		return {
-			tag: 'message',
-			attrs: {
-				id,
-				to: group,
-				type: messageType(message),
-				...(isStatus ? {} : { addressing_mode: addressingMode, phash: phash! }),
-				...opts.stanzaAttrs,
+			stanza: {
+				tag: 'message',
+				attrs: {
+					id,
+					to: group,
+					type: messageType(message),
+					...eventEditAttrs(message),
+					...(isStatus ? {} : { addressing_mode: addressingMode, phash: phash! }),
+					...opts.stanzaAttrs,
+				},
+				content,
 			},
-			content,
+			commit,
 		}
 	}
 
@@ -1384,12 +1386,61 @@ export class Sender {
 		})
 	}
 
+	/**
+	 * Reads the "who has our sender key" file. A missing, unreadable or corrupt file just means "nobody is known to
+	 * have it" (the next send re-distributes the key, which is always safe). Entries that are not
+	 * `<group>|<senderKeyId>` with a list of device JIDs (e.g. a leftover `<group>#only0|...` key from an older
+	 * split send) and entries of a sender key other than our current one are dropped.
+	 */
+	#loadMemory(): Record<string, string[]> {
+		const path = this.d.senderKeyMemoryPath
+		const out: Record<string, string[]> = {}
+		if (!path || !existsSync(path)) return out
+		let raw: unknown
+		try {
+			raw = JSON.parse(readFileSync(path, 'utf8'))
+		} catch {
+			return out
+		}
+		if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+		const me = this.d.creds.me
+		const current = me
+			? new Set([signalAddressString(me.id), ...(me.lid ? [signalAddressString(me.lid)] : [])])
+			: undefined
+		for (const [key, devices] of Object.entries(raw)) {
+			const m = /^([^|#]+@(?:g\.us|broadcast))\|([^|]+)$/.exec(key)
+			if (!m || (current && !current.has(m[2]!))) continue
+			if (!Array.isArray(devices) || !devices.every((x) => typeof x === 'string')) continue
+			out[key] = [...new Set(devices as string[])]
+		}
+		return out
+	}
+
+	/** Forgets who holds our sender key for this group (every key id, plus the pre-keyed legacy entry), and
+	 * invalidates sends that staged a commit before. */
+	#forgetGroupKeys(group: string): void {
+		this.#memoryGen.set(group, (this.#memoryGen.get(group) ?? 0) + 1)
+		let changed = false
+		for (const k of Object.keys(this.#memory))
+			if (k === group || k.startsWith(`${group}|`)) {
+				delete this.#memory[k]
+				changed = true
+			}
+		if (changed) this.#saveMemory()
+	}
+
+	/** Best effort: the message is already out when this runs after an ack, so a full disk must not turn a
+	 * delivered send into a thrown error. The in-memory state stays correct for this process either way. */
 	#saveMemory(): void {
 		const path = this.d.senderKeyMemoryPath
 		if (!path) return
-		mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-		writeFileSync(`${path}.tmp`, JSON.stringify(this.#memory), { mode: 0o600 })
-		renameSync(`${path}.tmp`, path)
+		try {
+			mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+			writeFileSync(`${path}.tmp`, JSON.stringify(this.#memory), { mode: 0o600 })
+			renameSync(`${path}.tmp`, path)
+		} catch (err) {
+			this.d.logger.event('send.sender-key-memory.save-failed', { error: String(err) })
+		}
 	}
 }
 
@@ -1412,35 +1463,66 @@ function withMessageSecret(message: Record<string, unknown>): Record<string, unk
 	return { ...message, messageContextInfo: { ...info, messageSecret: randomBytes(32) } }
 }
 
+/**
+ * The message as the receiving client reads it back: `deviceSentMessage` peeled first (it carries the
+ * destination, not content), then the send-side wrappers (view-once, ephemeral, spoiler, ...).
+ */
+function unwrapSentContent(message: Record<string, unknown>): Record<string, unknown> {
+	const device = (message['deviceSentMessage'] as { message?: Record<string, unknown> } | undefined)
+		?.message
+	const inner = device ?? message
+	return unwrapForSend(inner) ?? inner
+}
+
+/** The `edit="1"` stanza attribute an event edit carries; callers spread it before their own stanzaAttrs. */
+function eventEditAttrs(message: Record<string, unknown>): Record<string, string> {
+	return eventKind(message) === 'edit' ? { edit: '1' } : {}
+}
+
+/**
+ * The single `<meta event_type="creation|edit"/>` an event send needs, or undefined when the message is no
+ * event or the caller already supplied an event_type meta of its own (it wins, so there is never a second one).
+ */
+function eventMetaNode(
+	message: Record<string, unknown>,
+	supplied: BinaryNode[] | undefined,
+): BinaryNode | undefined {
+	const kind = eventKind(message)
+	if (!kind) return undefined
+	if (supplied?.some((n) => n.tag === 'meta' && n.attrs['event_type'] !== undefined))
+		return undefined
+	return { tag: 'meta', attrs: { event_type: kind } }
+}
+
+/**
+ * The stanza `type` of an outgoing message. It describes the inner content exactly as the receiving client
+ * reads it back, so wrapped messages (view-once, ephemeral, document with caption, spoiler, ...) are
+ * classified by what they wrap. Buttons, lists and templates stay "text": only the <biz> node and the
+ * caller's own opts.extraNodes make those interactive.
+ */
 function messageType(message: Record<string, unknown>): string {
-	// Sticker wrappers carry an inner `stickerMessage`; classify by that inner message so the stanza
-	// goes out as `media` (type + mediatype), not `text` - the shape the server drops.
-	const sticker =
-		(message['lottieStickerMessage'] as { message?: Record<string, unknown> } | undefined)
-			?.message ??
-		(message['audioStickerMessage'] as { message?: Record<string, unknown> } | undefined)?.message
-	if (sticker) return messageType(sticker)
-	const q = (message['questionMessage'] as { message?: Record<string, unknown> } | undefined)
-		?.message
-	if (q) return messageType(q)
-	// Event cards (and buttons/lists/templates, which stay "text" - only the <biz> node and its
-	// own explicit opts.extraNodes make those interactive) are wrapped in viewOnceMessage.
-	const v = (message['viewOnceMessage'] as { message?: Record<string, unknown> } | undefined)
-		?.message
-	if (v?.['eventMessage']) return 'event'
-	if (message['reactionMessage']) return 'reaction'
+	if (eventKind(message)) return 'event'
+	const m = unwrapForSend(message) ?? message
+	if (m['reactionMessage']) return 'reaction'
 	if (
-		message['pollCreationMessage'] ||
-		message['pollCreationMessageV2'] ||
-		message['pollCreationMessageV3'] ||
-		message['pollCreationMessageV5']
+		m['pollCreationMessage'] ||
+		m['pollCreationMessageV2'] ||
+		m['pollCreationMessageV3'] ||
+		m['pollCreationMessageV5']
 	)
 		return 'poll'
-	if (message['pollCreationOptionImageMessage']) return 'media'
+	// Not in the send wrapper list on purpose (see SEND_TYPE_WRAPPERS), so it is checked on both levels.
+	if (message['pollCreationOptionImageMessage'] || m['pollCreationOptionImageMessage'])
+		return 'media'
 	if (
-		['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage', 'stickerMessage'].some(
-			(k) => message[k],
-		)
+		[
+			'imageMessage',
+			'videoMessage',
+			'audioMessage',
+			'documentMessage',
+			'stickerMessage',
+			'ptvMessage',
+		].some((k) => m[k])
 	)
 		return 'media'
 	return 'text'

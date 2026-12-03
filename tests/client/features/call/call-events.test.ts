@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import type { BinaryNode } from '../../../../src/codec/index.js'
 import { callAck, parseCall, rejectCall } from '../../../../src/client/features/call/call-events.js'
 
 describe('call events', () => {
@@ -61,7 +62,7 @@ describe('call events', () => {
 	})
 
 	it('marks a silent (lightweight) group call and says why', () => {
-		const node = {
+		const node: BinaryNode = {
 			tag: 'call',
 			attrs: { from: '21@lid', id: 'A', t: '1793647914' },
 			content: [
@@ -94,7 +95,7 @@ describe('call events', () => {
 			...node,
 			content: [
 				{
-					...node.content[0]!,
+					...(node.content as BinaryNode[])[0]!,
 					attrs: { 'call-creator': '21@lid', 'call-id': 'C9', caller_pn: 'x' },
 					content: [{ tag: 'silence', attrs: { reason: 'Bad Reason!' } }],
 				},
@@ -107,7 +108,7 @@ describe('call events', () => {
 	})
 
 	it('lists who is in the waiting room of a call link, guests included', () => {
-		const update = (users: object[]) => ({
+		const update = (users: BinaryNode[]): BinaryNode => ({
 			tag: 'call',
 			attrs: { from: 'C1@call', id: '9', t: '1793648782' },
 			content: [
