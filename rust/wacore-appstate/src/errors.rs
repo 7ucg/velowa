@@ -38,6 +38,15 @@ pub enum AppStateError {
     PatchSnapshotMACMismatch,
     #[error("patch MAC mismatch")]
     PatchMACMismatch,
+    /// The patch carried no `patchMac`. The server cannot forge one (it never
+    /// holds the app-state key), so a patch without it is unauthenticated, not
+    /// merely unverifiable: fatal for the collection, like a wrong MAC.
+    #[error("patch MAC missing")]
+    PatchMACMissing,
+    /// The patch carried no `snapshotMac`. `patchMac` covers it, so a patch
+    /// that strips it has no aggregate to anchor to; fatal for the collection.
+    #[error("patch snapshot MAC missing")]
+    PatchSnapshotMACMissing,
     #[error("patch version mismatch: expected {expected}, got {got}")]
     PatchVersionMismatch { expected: u64, got: u64 },
     // WA Web (WAWebSyncdValidateMutations) reports SAME_INDEX_FOR_MULTIPLE_MUTATIONS_IN_PATCH

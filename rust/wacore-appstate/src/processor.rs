@@ -316,6 +316,13 @@ where
         });
     }
 
+    // Fail closed: with MAC validation on, a patch that names no key cannot be authenticated, and
+    // skipping the MAC check for it would let an unauthenticated patch through. Checked before
+    // any state moves.
+    if validate_macs && patch.key_id.id.is_none() {
+        return Err(AppStateError::MissingKeyId);
+    }
+
     // SyncdOperation is an open enum: reject unknown/missing operations and a missing record up
     // front, before any state is mutated — the LTHash math below can only add (SET) or subtract
     // (REMOVE), so guessing at an unknown op corrupts the hash in a way that only surfaces later
@@ -382,14 +389,19 @@ where
     );
 
     // Validate MACs if requested
-    if validate_macs && let Some(key_id) = patch.key_id.id.as_ref() {
+    if validate_macs {
+        // Presence was enforced up front, so this is only a typed fallback.
+        let key_id = patch
+            .key_id
+            .id
+            .as_ref()
+            .ok_or(AppStateError::MissingKeyId)?;
         let keys = get_keys(key_id)?;
         let verdict = validate_patch_macs(
             patch,
             state,
             &keys,
             collection_name,
-            had_no_prior_state,
             hash_update_result.has_missing_remove,
         )?;
         if verdict.snapshot_mac_diverged && !state.mac_mismatch_fatal {
@@ -542,13 +554,6 @@ pub struct PatchMacVerdict {
 ///   comparison entirely, mirroring WA Web's `if (E && k) return null`.
 /// * `keys` - The expanded app state keys for MAC computation
 /// * `collection_name` - The collection name
-/// * `had_no_prior_state` - True for the genesis patch (version 1) seeding an empty
-///   collection. Its ltHash is the known empty baseline, so the aggregate MACs are
-///   still computable and a genesis patch that *omits* either one is treated as
-///   tampering: that is the curated-baseline attack, where a server serves a
-///   record set with the aggregate MACs stripped. The empty + non-genesis case
-///   (a patch that can't anchor the ltHash) is rejected upstream in
-///   `process_patch_list` as a retryable resync.
 /// * `has_missing_remove` - If true, a REMOVE mutation was missing its previous value.
 ///   WhatsApp Web reports this as MAC-failure telemetry, but it does not make
 ///   aggregate MAC mismatches acceptable.
@@ -557,7 +562,6 @@ pub fn validate_patch_macs(
     state: &HashState,
     keys: &ExpandedAppStateKeys,
     collection_name: &str,
-    had_no_prior_state: bool,
     has_missing_remove: bool,
 ) -> Result<PatchMacVerdict, AppStateError> {
     match patch.patch_mac.as_ref() {
@@ -576,13 +580,20 @@ pub fn validate_patch_macs(
                 return Err(AppStateError::PatchMACMismatch);
             }
         }
-        // WA Web treats a missing patchMac as a failed comparison (fatal). A genesis
-        // patch that omits it is exactly the curated-baseline case, so reject rather
-        // than accept an unauthenticated record set. Non-genesis patches keep the
-        // prior lenient behavior (patchMac only enforced when present).
-        None if had_no_prior_state => return Err(AppStateError::PatchMACMismatch),
-        None => {}
+        // A missing patchMac is fatal for every patch, genesis or not (the app reports
+        // MissingPatchMac). The server cannot forge the MAC, so a patch that omits it is an
+        // unauthenticated record set: the curated-baseline attack. Genesis patches get no
+        // exemption, because their ltHash baseline (empty) is known and both aggregate MACs
+        // are computable.
+        None => return Err(AppStateError::PatchMACMissing),
     }
+
+    // Likewise a patch without snapshotMac is fatal (the app's MissingPatchSnapshotMac),
+    // checked before the divergence latch below: the latch only skips the *comparison* of a
+    // MAC that is present, never the requirement that it be there.
+    let Some(snap_mac) = patch.snapshot_mac.as_ref() else {
+        return Err(AppStateError::PatchSnapshotMACMissing);
+    };
 
     // Already known to be diverged: WA Web short-circuits before recomputing.
     if state.mac_mismatch_fatal {
@@ -591,33 +602,27 @@ pub fn validate_patch_macs(
         });
     }
 
-    if let Some(snap_mac) = patch.snapshot_mac.as_ref() {
-        let computed_snap = state.generate_snapshot_mac(collection_name, &keys.snapshot_mac);
-        trace!(
+    let computed_snap = state.generate_snapshot_mac(collection_name, &keys.snapshot_mac);
+    trace!(
+        target: "AppState",
+        "Patch {} v{} snapshotMAC: computed={}, expected={}",
+        collection_name,
+        state.version,
+        hex::encode(&computed_snap),
+        hex::encode(snap_mac)
+    );
+    if computed_snap != *snap_mac {
+        debug!(
             target: "AppState",
-            "Patch {} v{} snapshotMAC: computed={}, expected={}",
+            "Patch {} v{} snapshotMAC MISMATCH! ltHash=...{}, hasMissingRemove={}",
             collection_name,
             state.version,
-            hex::encode(&computed_snap),
-            hex::encode(snap_mac)
+            hex::encode(&state.hash[120..]),
+            has_missing_remove
         );
-        if computed_snap != *snap_mac {
-            debug!(
-                target: "AppState",
-                "Patch {} v{} snapshotMAC MISMATCH! ltHash=...{}, hasMissingRemove={}",
-                collection_name,
-                state.version,
-                hex::encode(&state.hash[120..]),
-                has_missing_remove
-            );
-            return Ok(PatchMacVerdict {
-                snapshot_mac_diverged: true,
-            });
-        }
-    } else if had_no_prior_state {
-        // A genesis patch that supplies patchMac but strips snapshotMac has no
-        // aggregate to anchor at all; that is omission, not divergence.
-        return Err(AppStateError::PatchSnapshotMACMismatch);
+        return Ok(PatchMacVerdict {
+            snapshot_mac_diverged: true,
+        });
     }
 
     Ok(PatchMacVerdict::default())
@@ -1226,7 +1231,9 @@ mod tests {
         let patch = wa::SyncdPatch {
             version: buffa::MessageField::some(wa::SyncdVersion { version: Some(2) }),
             mutations: vec![wa::SyncdMutation {
-                operation: Some(buffa::EnumValue::Known(wa::syncd_mutation::SyncdOperation::SET)),
+                operation: Some(buffa::EnumValue::Known(
+                    wa::syncd_mutation::SyncdOperation::SET,
+                )),
                 record: buffa::MessageField::none(),
             }],
             key_id: buffa::MessageField::some(wa::KeyId {
@@ -1272,7 +1279,7 @@ mod tests {
         patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 2));
         let state = state_at(2, 3);
 
-        let verdict = validate_patch_macs(&patch, &state, &keys, "regular", false, true)
+        let verdict = validate_patch_macs(&patch, &state, &keys, "regular", true)
             .expect("an authentic patch must not fail on the aggregate ltHash");
 
         assert!(verdict.snapshot_mac_diverged);
@@ -1292,7 +1299,7 @@ mod tests {
         let mut state = state_at(3, 3);
         state.mac_mismatch_fatal = true;
 
-        let verdict = validate_patch_macs(&patch, &state, &keys, "regular", false, false)
+        let verdict = validate_patch_macs(&patch, &state, &keys, "regular", false)
             .expect("a latched collection must not re-raise the mismatch");
 
         assert!(
@@ -1314,15 +1321,15 @@ mod tests {
         let mut state = state_at(2, 5);
         state.mac_mismatch_fatal = true;
 
-        let err = validate_patch_macs(&patch, &state, &keys, "regular", false, true)
+        let err = validate_patch_macs(&patch, &state, &keys, "regular", true)
             .expect_err("neither latching nor hasMissingRemove is a patchMAC bypass");
 
         assert!(matches!(err, AppStateError::PatchMACMismatch));
     }
 
-    // F2: WA Web validates the aggregate MACs on every patch, genesis included.
-    // A genesis patch that OMITS one is the curated-baseline attack and stays
-    // fatal — omission is not divergence.
+    // WA Web validates the aggregate MACs on every patch, genesis included, and treats an
+    // ABSENT patchMac / snapshotMac as fatal (MissingPatchMac / MissingPatchSnapshotMac): the
+    // omission is the curated-baseline attack, not divergence. No patch is exempt.
 
     #[test]
     fn validate_patch_macs_rejects_genesis_tampered_patch_mac() {
@@ -1332,7 +1339,7 @@ mod tests {
             patch_mac: Some(vec![0u8; 32]),
             ..Default::default()
         };
-        let err = validate_patch_macs(&patch, &state_at(1, 5), &keys, "regular", true, false)
+        let err = validate_patch_macs(&patch, &state_at(1, 5), &keys, "regular", false)
             .expect_err("genesis patchMAC must be validated, not skipped");
         assert!(matches!(err, AppStateError::PatchMACMismatch));
     }
@@ -1340,16 +1347,13 @@ mod tests {
     #[test]
     fn validate_patch_macs_rejects_genesis_missing_patch_mac() {
         let keys = expand_app_state_keys(&[7u8; 32]);
-        // No snapshot_mac and no patch_mac: a curated baseline with the aggregate
-        // MAC stripped. The server can't forge it (no app-state key), so a genesis
-        // patch that omits it must be rejected rather than silently accepted.
         let patch = wa::SyncdPatch {
             version: buffa::MessageField::some(wa::SyncdVersion { version: Some(1) }),
             ..Default::default()
         };
-        let err = validate_patch_macs(&patch, &state_at(1, 5), &keys, "regular", true, false)
+        let err = validate_patch_macs(&patch, &state_at(1, 5), &keys, "regular", false)
             .expect_err("genesis patch without patchMAC must be rejected");
-        assert!(matches!(err, AppStateError::PatchMACMismatch));
+        assert!(matches!(err, AppStateError::PatchMACMissing));
     }
 
     #[test]
@@ -1362,9 +1366,52 @@ mod tests {
             ..Default::default()
         };
         patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 1));
-        let err = validate_patch_macs(&patch, &state_at(1, 3), &keys, "regular", true, false)
+        let err = validate_patch_macs(&patch, &state_at(1, 3), &keys, "regular", false)
             .expect_err("genesis patch without snapshotMAC must be rejected");
-        assert!(matches!(err, AppStateError::PatchSnapshotMACMismatch));
+        assert!(matches!(err, AppStateError::PatchSnapshotMACMissing));
+    }
+
+    #[test]
+    fn validate_patch_macs_rejects_non_genesis_missing_patch_mac() {
+        let keys = expand_app_state_keys(&[7u8; 32]);
+        let patch = wa::SyncdPatch {
+            version: buffa::MessageField::some(wa::SyncdVersion { version: Some(5) }),
+            snapshot_mac: Some(vec![0u8; 32]),
+            ..Default::default()
+        };
+        let err = validate_patch_macs(&patch, &state_at(5, 3), &keys, "regular", false)
+            .expect_err("a non-genesis patch without patchMAC is unauthenticated");
+        assert!(matches!(err, AppStateError::PatchMACMissing));
+    }
+
+    #[test]
+    fn validate_patch_macs_rejects_non_genesis_missing_snapshot_mac() {
+        let keys = expand_app_state_keys(&[7u8; 32]);
+        let mut patch = wa::SyncdPatch {
+            version: buffa::MessageField::some(wa::SyncdVersion { version: Some(5) }),
+            ..Default::default()
+        };
+        patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 5));
+        let err = validate_patch_macs(&patch, &state_at(5, 3), &keys, "regular", false)
+            .expect_err("a non-genesis patch without snapshotMAC must be rejected");
+        assert!(matches!(err, AppStateError::PatchSnapshotMACMissing));
+    }
+
+    /// A latched (diverged) collection skips the snapshotMac *comparison* only; an absent
+    /// snapshotMac stays fatal.
+    #[test]
+    fn validate_patch_macs_requires_snapshot_mac_even_when_latched() {
+        let keys = expand_app_state_keys(&[7u8; 32]);
+        let mut patch = wa::SyncdPatch {
+            version: buffa::MessageField::some(wa::SyncdVersion { version: Some(5) }),
+            ..Default::default()
+        };
+        patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 5));
+        let mut state = state_at(5, 3);
+        state.mac_mismatch_fatal = true;
+        let err = validate_patch_macs(&patch, &state, &keys, "regular", false)
+            .expect_err("latching must not excuse a missing snapshotMAC");
+        assert!(matches!(err, AppStateError::PatchSnapshotMACMissing));
     }
 
     #[test]
@@ -1379,7 +1426,7 @@ mod tests {
         };
         patch.snapshot_mac = Some(state.generate_snapshot_mac("regular", &keys.snapshot_mac));
         patch.patch_mac = Some(generate_patch_mac(&patch, "regular", &keys.patch_mac, 1));
-        let verdict = validate_patch_macs(&patch, &state, &keys, "regular", true, false)
+        let verdict = validate_patch_macs(&patch, &state, &keys, "regular", false)
             .expect("legitimate genesis patch with correct MACs must be accepted");
         assert!(!verdict.snapshot_mac_diverged);
     }
@@ -1425,6 +1472,153 @@ mod tests {
             result.state.mac_mismatch_fatal,
             "the divergence must be latched so it is not re-detected every patch"
         );
+    }
+
+    /// Builds a signed one-SET patch at `version` over a state at `version - 1`, so each
+    /// fail-closed test can strip exactly one field from an otherwise valid patch.
+    fn signed_patch_at(
+        version: u64,
+        keys: &ExpandedAppStateKeys,
+        key_id: &[u8],
+    ) -> (wa::SyncdPatch, HashState) {
+        let record = create_encrypted_record(
+            wa::syncd_mutation::SyncdOperation::SET,
+            &[9u8; 32],
+            keys,
+            key_id,
+            1,
+        );
+        let mut patch = wa::SyncdPatch {
+            version: buffa::MessageField::some(wa::SyncdVersion {
+                version: Some(version),
+            }),
+            mutations: vec![wa::SyncdMutation {
+                operation: Some(wa::syncd_mutation::SyncdOperation::SET.into()),
+                record: buffa::MessageField::some(record),
+            }],
+            key_id: buffa::MessageField::some(wa::KeyId {
+                id: Some(key_id.to_vec()),
+            }),
+            ..Default::default()
+        };
+        // Sign over the post-patch ltHash, as the sender does.
+        let base = if version == 1 {
+            HashState::default()
+        } else {
+            state_at(version - 1, 0)
+        };
+        let mut probe = base.clone();
+        let gk = |_: &[u8]| Ok(Arc::new(keys.clone()));
+        let gp = |_: &[u8]| Ok(None);
+        process_patch(&patch, &mut probe, gk, gp, false, "regular").expect("probe apply");
+        patch.snapshot_mac = Some(probe.generate_snapshot_mac("regular", &keys.snapshot_mac));
+        patch.patch_mac = Some(generate_patch_mac(
+            &patch,
+            "regular",
+            &keys.patch_mac,
+            version,
+        ));
+        (patch, base)
+    }
+
+    fn apply_validated(
+        patch: &wa::SyncdPatch,
+        base: &HashState,
+        keys: &ExpandedAppStateKeys,
+    ) -> Result<PatchProcessingResult, AppStateError> {
+        let mut state = base.clone();
+        let gk = |_: &[u8]| Ok(Arc::new(keys.clone()));
+        let gp = |_: &[u8]| Ok(None);
+        process_patch(patch, &mut state, gk, gp, true, "regular")
+    }
+
+    #[test]
+    fn process_patch_accepts_fully_authenticated_patches() {
+        let keys = expand_app_state_keys(&[7u8; 32]);
+        for version in [1, 6] {
+            let (patch, base) = signed_patch_at(version, &keys, b"test_key_id");
+            let res = apply_validated(&patch, &base, &keys);
+            assert!(res.is_ok(), "valid v{version} patch must pass: {res:?}");
+        }
+    }
+
+    #[test]
+    fn process_patch_rejects_missing_key_id_when_validating() {
+        let keys = expand_app_state_keys(&[7u8; 32]);
+        for version in [1, 6] {
+            let (mut patch, base) = signed_patch_at(version, &keys, b"test_key_id");
+            patch.key_id = Default::default();
+            let err = apply_validated(&patch, &base, &keys)
+                .expect_err("a patch without keyId cannot be authenticated");
+            assert!(
+                matches!(err, AppStateError::MissingKeyId),
+                "v{version}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn process_patch_rejects_missing_patch_mac_when_validating() {
+        let keys = expand_app_state_keys(&[7u8; 32]);
+        for version in [1, 6] {
+            let (mut patch, base) = signed_patch_at(version, &keys, b"test_key_id");
+            patch.patch_mac = None;
+            let err = apply_validated(&patch, &base, &keys).expect_err("patchMAC is mandatory");
+            assert!(
+                matches!(err, AppStateError::PatchMACMissing),
+                "v{version}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn process_patch_rejects_missing_snapshot_mac_when_validating() {
+        let keys = expand_app_state_keys(&[7u8; 32]);
+        for version in [1, 6] {
+            let (mut patch, base) = signed_patch_at(version, &keys, b"test_key_id");
+            patch.snapshot_mac = None;
+            // Re-sign so only the omission, not a stale patchMAC, is what gets rejected.
+            patch.patch_mac = Some(generate_patch_mac(
+                &patch,
+                "regular",
+                &keys.patch_mac,
+                version,
+            ));
+            let err = apply_validated(&patch, &base, &keys).expect_err("snapshotMAC is mandatory");
+            assert!(
+                matches!(err, AppStateError::PatchSnapshotMACMissing),
+                "v{version}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn process_patch_rejects_wrong_patch_mac_when_validating() {
+        let keys = expand_app_state_keys(&[7u8; 32]);
+        for version in [1, 6] {
+            let (mut patch, base) = signed_patch_at(version, &keys, b"test_key_id");
+            patch.patch_mac = Some(vec![0u8; 32]);
+            let err = apply_validated(&patch, &base, &keys).expect_err("wrong patchMAC is fatal");
+            assert!(
+                matches!(err, AppStateError::PatchMACMismatch),
+                "v{version}: {err:?}"
+            );
+        }
+    }
+
+    /// The lenient path is for callers that opted out of validation (probe applies), and
+    /// stays lenient: nothing below is checked when `validate_macs` is false.
+    #[test]
+    fn process_patch_without_validation_ignores_missing_macs() {
+        let keys = expand_app_state_keys(&[7u8; 32]);
+        let (mut patch, base) = signed_patch_at(6, &keys, b"test_key_id");
+        patch.patch_mac = None;
+        patch.snapshot_mac = None;
+        patch.key_id = Default::default();
+        let mut state = base;
+        let gk = |_: &[u8]| Ok(Arc::new(keys.clone()));
+        let gp = |_: &[u8]| Ok(None);
+        assert!(process_patch(&patch, &mut state, gk, gp, false, "regular").is_ok());
     }
 
     #[test]
