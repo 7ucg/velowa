@@ -15,7 +15,9 @@
   member (and, unless the group lets every member share, an admin), the bundle must be addressed to us, and
   every message is checked (group and id shape, time window, counts, no protocol or nested-bundle content,
   comments and associated children need their parent); a message that fails is listed in `skipped` and the
-  rest still arrive. `key.fromMe` is always rewritten to false. `client.readGroupHistory(msg)` does the same on
+  rest still arrive. `key.fromMe` is always rewritten to false. A bundle is vouched for by its sender, not
+  authenticated: every message carries `attestedBy` (the bundle sender) and `authorIsMember` (whether the named
+  author is a current member; former members are kept but flagged), so never show the author as verified. `client.readGroupHistory(msg)` does the same on
   demand and rejects with a `GroupHistoryRejectedError` (`reason`: `not_a_receiver`, `sender_not_member`,
   `sender_not_allowed`, `bad_hash`, `download_failed`, ...). Only the receive side exists; sending a bundle is
   not built.

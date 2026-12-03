@@ -84,6 +84,18 @@ export type GroupHistorySkipReason =
 /** A `WebMessageInfo` as plain JSON (longs as strings, bytes as base64), with a checked key. */
 export interface GroupHistoryMessage {
 	key: { remoteJid: string; fromMe: boolean; id: string; participant?: string }
+	/**
+	 * Who vouches for this entry: the member who sent the bundle. A bundle is sender-attested, not
+	 * authenticated - its sender can name any author in `key.participant` - so never present the author as
+	 * verified. Different from `key.participant` whenever the bundle sender relays someone else's message.
+	 */
+	attestedBy: string
+	/**
+	 * Whether the named author is a current member of the group. Former members legitimately appear in a
+	 * history, so a `false` here is not a rejection reason; it only means the claim cannot be cross-checked
+	 * against the member list.
+	 */
+	authorIsMember: boolean
 	messageTimestamp?: string | number
 	message?: Record<string, unknown>
 	pushName?: string
@@ -207,6 +219,15 @@ export function parseGroupHistoryBundle(
 	}
 }
 
+/** The group participant known by `jid` under any of its addresses (LID, phone number), device part ignored. */
+function findParticipant(group: Pick<GroupMetadata, 'participants'>, jid: string) {
+	const who = jidNormalizedUser(jid)
+	if (!who) return undefined
+	return group.participants.find((x) =>
+		[x.id, x.phoneNumber, x.lid].some((j) => j && jidNormalizedUser(j) === who),
+	)
+}
+
 /**
  * Whether `sender` may have shared this group's history: it must be a member, and either an admin or - when the
  * group lets every member share (`member_share_group_history_mode`) - any member. Participants are matched by
@@ -217,9 +238,7 @@ export function checkGroupHistorySender(
 	sender: string,
 ): void {
 	const who = jidNormalizedUser(sender)
-	const p = group.participants.find((x) =>
-		[x.id, x.phoneNumber, x.lid].some((j) => j && jidNormalizedUser(j) === who),
-	)
+	const p = findParticipant(group, sender)
 	if (!who || !p) throw new GroupHistoryRejectedError('sender_not_member')
 	if (p.admin) return
 	if (
@@ -242,6 +261,8 @@ export function decodeGroupHistory(plain: Uint8Array): Raw {
 export interface ValidateOptions {
 	group: string
 	sender: string
+	/** The group's current members, to flag each author as a member or not (see `authorIsMember`). */
+	members?: Pick<GroupMetadata, 'participants'>
 	/** The bundle message's own send time (unix seconds); contained messages cannot be newer than this. */
 	bundleTimestamp?: number
 	metadata: GroupHistoryMetadata
@@ -289,7 +310,12 @@ export function validateGroupHistory(
 		}
 		if (seen.has(id)) return skip('duplicate')
 		seen.add(id)
-		return { ...w, key: { ...key, fromMe: false, participant } } as GroupHistoryMessage
+		return {
+			...w,
+			key: { ...key, fromMe: false, participant },
+			attestedBy: o.sender,
+			authorIsMember: !!o.members && !!findParticipant(o.members, participant),
+		} as GroupHistoryMessage
 	}
 
 	const messages: GroupHistoryMessage[] = []
@@ -414,6 +440,7 @@ export async function loadGroupHistory(
 	const checked = validateGroupHistory(decodeGroupHistory(plain), {
 		group: input.group,
 		sender: input.sender,
+		members,
 		...(input.timestamp !== undefined && { bundleTimestamp: input.timestamp }),
 		metadata,
 	})

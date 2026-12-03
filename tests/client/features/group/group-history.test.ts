@@ -169,12 +169,18 @@ describe('validateGroupHistory', () => {
 		messageCount: 10,
 		...over,
 	})
-	const run = (h: Record<string, unknown>, m = meta(), bundleTimestamp = T0 + 100) =>
+	const run = (
+		h: Record<string, unknown>,
+		m = meta(),
+		bundleTimestamp = T0 + 100,
+		withMembers: typeof members | null = members,
+	) =>
 		validateGroupHistory(decodeGroupHistory(encodeProto('GroupHistory', h)), {
 			group: GROUP,
 			sender: SENDER,
 			bundleTimestamp,
 			metadata: m,
+			...(withMembers && { members: withMembers }),
 		})
 
 	it('keeps valid messages in bundle order and flags nothing', () => {
@@ -205,6 +211,33 @@ describe('validateGroupHistory', () => {
 			'timestamp_after_bundle',
 			'timestamp_too_old',
 		])
+	})
+
+	it('marks every entry as attested by the bundle sender and flags authors that are not members', () => {
+		const stranger = '4915600000099@s.whatsapp.net'
+		const r = run({
+			messages: [
+				wmi('AA01', T0 + 5),
+				wmi('AA02', T0 + 6, { key: { remoteJid: GROUP, id: 'AA02', participant: ME } }),
+				wmi('AA03', T0 + 7, { key: { remoteJid: GROUP, id: 'AA03', participant: stranger } }),
+				wmi('AA04', T0 + 8, { key: { remoteJid: GROUP, fromMe: true, id: 'AA04' } }),
+			],
+		})
+		// The bundle sender can name any author; the entry says who vouches for it, never that it is verified.
+		expect(r.messages.map((m) => m.attestedBy)).toEqual([SENDER, SENDER, SENDER, SENDER])
+		expect(r.messages.map((m) => [m.key.participant, m.authorIsMember])).toEqual([
+			[SENDER, true],
+			[ME, true],
+			[stranger, false],
+			[SENDER, true],
+		])
+		// A former member is not a rejection reason: the entry is kept, only flagged.
+		expect(r.skipped).toEqual([])
+	})
+
+	it('flags no author as a member when the member list is not given', () => {
+		const r = run({ messages: [wmi('AA01', T0 + 5)] }, meta(), T0 + 100, null)
+		expect(r.messages[0]).toMatchObject({ attestedBy: SENDER, authorIsMember: false })
 	})
 
 	it('makes a forged fromMe read as the bundle sender, never as us', () => {
