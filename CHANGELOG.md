@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+
+## 1.6.0 - 2026-12-03
 - Added: `client.requestFullHistorySync({ fromTimestamp?, durationDays?, requestId? })` - ask the primary phone
   for a full history sync on demand, optionally bounded to a time window (the window is only sent when a bound
   is set). Resolves with the request id, which is also the peer stanza id. The new `history.full-sync-response`
