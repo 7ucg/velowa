@@ -1,6 +1,118 @@
 # Changelog
 
 ## Unreleased
+- Added: `client.requestFullHistorySync({ fromTimestamp?, durationDays?, requestId? })` - ask the primary phone
+  for a full history sync on demand, optionally bounded to a time window (the window is only sent when a bound
+  is set). Resolves with the request id, which is also the peer stanza id. The new `history.full-sync-response`
+  event carries the phone's answer code (`REQUEST_SUCCESS`, `DECLINED_SHARING_HISTORY`, ...); the history itself
+  still arrives as `history` chunks. Only answers from our own primary phone (device 0) are accepted, and
+  peer-data answers are now routed by the request type they echo (placeholder-resend answers behave as before).
+  `sendPeerMessage` accepts an optional stanza id, and the announced history-sync capabilities are built in one
+  shared place (`historySyncConfigOf`), so pairing and the on-demand request carry identical flags.
+- Added: receiving group history - a `messageHistoryBundle` a member shares after adding us is downloaded,
+  decrypted and validated, and delivered as the new `history.group` event (`{ group, sender, bundleId, metadata,
+  messages, associated, comments, pinned, skipped }`); nothing is stored for you. The sender must be a group
+  member (and, unless the group lets every member share, an admin), the bundle must be addressed to us, and
+  every message is checked (group and id shape, time window, counts, no protocol or nested-bundle content,
+  comments and associated children need their parent); a message that fails is listed in `skipped` and the
+  rest still arrive. `key.fromMe` is always rewritten to false. `client.readGroupHistory(msg)` does the same on
+  demand and rejects with a `GroupHistoryRejectedError` (`reason`: `not_a_receiver`, `sender_not_member`,
+  `sender_not_allowed`, `bad_hash`, `download_failed`, ...). Only the receive side exists; sending a bundle is
+  not built.
+- Added: `GroupMetadata.shareHistoryMode` (who may share the group's history with new members, as announced in
+  the group info), `GroupMetadata.historyEnabled` (the group's `<group_history/>` flag) and
+  `client.setGroupHistoryEnabled(jid, enabled)` (the `group_history_toggle` app-state action).
+- Changed: `groups.create` now states `member_share_group_history_mode` (default `all_member_share`, like the
+  app) instead of leaving it to the server; `communities.createGroup` does the same for a community sub-group,
+  while the community parent's own create stanza stays without it. Both take it as an optional last argument.
+- Fixed: a request still waiting for the server when the socket closes (an iq such as an app-state patch, a
+  message ack, a call ack) now rejects immediately with the typed, exported `ConnectionClosedError` instead of
+  waiting out the 20 s timeout. The outcome is unknown (the server may have applied it), so re-read state before
+  retrying a write.
+- Fixed: a failed app-state push because of a closed connection leaves the collection state untouched, and a
+  late app-state key request from a previous connection is no longer sent on the new one.
+- Added: phone-number to LID pairs are learned from the primary phone's LID migration mapping sync push (own
+  primary device only, bounded to 8 MiB / 100,000 mappings, `latestLid` with `assignedLid` as fallback); the
+  LID map persists a whole push with one write (`setMany`).
+- Fixed: undecryptable Meta AI (bot) replies are now acknowledged with a missing-message-secret nack (error 495),
+  so the server stops redelivering them.
+- Added: a Meta AI reply that cannot be opened (the secret of the message it answers is unknown, e.g. after a
+  restart, or authentication fails) now emits `message.unavailable` with `reason: 'bot'` once per stanza instead
+  of disappearing silently. Replies in Meta AI's hidden side chat are nacked with 495 and no longer logged as
+  decrypt failures or surfaced as events.
+- Fixed: wrapped messages (view-once v1/v2/v2-extension, ephemeral, document with caption, spoiler,
+  group-mentioned, edited, question, lottie/audio sticker) are now classified by their inner content when choosing
+  the stanza `type`, using the same wrapper set the receive side unwraps. A view-once or ephemeral image now
+  leaves as `type="media"` instead of `type="text"`, on 1:1, group and split-group sends.
+- Fixed: event cards sent through `sendEvent` (a bare top-level `eventMessage`; there is no view-once wrapper
+  around it, contrary to what the 1.5.0 note says) now go out as `type="event"` with `<meta event_type="creation"/>`
+  on the 1:1 and group paths. Before this they were sent as `type="text"` without the meta.
+- Changed: an `EVENT_EDIT` secret-encrypted message now gets `type="event"`, `edit="1"` and a single
+  `<meta event_type="edit"/>` from the sender itself, on the first send and on a retry resend; `editEvent` no
+  longer builds that shape by hand. A retry resend of an event card or event edit now carries the event `<meta>`
+  child like the first send (it carried none before).
+- Fixed: a split group send (`sendSplitGroupMessage` / `.adminsplit`) no longer leaves a wrong "who has our sender
+  key" record. The group's entries are cleared afterwards, so the next normal send hands the current key to every
+  device again (members or admins could otherwise stay stuck on "waiting for this message").
+- Fixed: the sender-key memory is written only after the server acked the message. A failed or timed-out group
+  send no longer marks devices as having our key, so a retry still carries the key distribution.
+- Fixed: a corrupt or legacy `sender-key-memory.json` no longer makes the client constructor throw. Malformed,
+  legacy (`<group>#only0|...`) and old-key entries are dropped on load, and a failing save is logged instead of
+  failing a delivered send.
+- Fixed: a message to our own account addressed by LID is recognised as a self-chat (both the phone-number and the
+  LID user are checked, as `mineOf` already did); a reply in the Message-Yourself chat found no "other" device and
+  wrongly threw.
+- Added: `Client.customChatList(id, name, extra?)` to create a custom chat list (filter pill), and exported
+  `CHAT_LIST_TYPES`, `ChatListType` and `LabelEdit` from the package entry.
+- Changed: `addLabel` now writes the whole label definition (color, predefinedId, deleted, orderIndex, isActive,
+  type, isImmutable, muteEndTimeMs), validates id, name and list type (an unknown type throws instead of being
+  silently dropped) and writes `predefinedId: 0` correctly. `predefinedId` is now typed as a number; the old
+  string form is still accepted and converted, and `color` is optional. `deleted` is always sent (false by
+  default).
+- Added: a recoverable read model of custom chat labels: `getChatLabels()` returns the custom lists and the chats
+  on them (persisted next to the `regular` app-state collection, so it survives restarts) with a `syncState` of
+  `uninitialized`, `partial` or `synced`; `rebuildChatLabels()` downloads the collection again; the new
+  `labels.update` event delivers the view when it changes. `labelChats(changes)` ties or unties several chats from
+  labels in one app-state patch; two changes for the same chat and label are rejected before anything is sent.
+- Fixed: app-state sync - a snapshot request answered with a non-zero collection version but no snapshot and no
+  patches is retried instead of being taken as an empty collection, and a repeated collection in one reply is
+  applied once.
+- Fixed (security): app-state patches are now rejected (fatal for that collection) when they carry no keyId, no
+  patchMac or no snapshotMac, or a wrong patchMac, for genesis and later patches alike. The check used to be
+  skipped or tolerated for non-genesis patches. Needs the next wasm build to take effect.
+- Added: `downloadMedia`/`mediaOf` know the group-history blob type (HKDF info `Group History`, a bare literal
+  instead of the usual `WhatsApp <X> Keys`), and a message announcing the same sha256 as plaintext and ciphertext
+  hash (an unencrypted blob) is now downloaded as unencrypted, verified by that hash, instead of failing on a
+  `mediaKey` that cannot authenticate anything. Thumbnails get the same detection.
+- Fixed: `updateMediaMessage` returned a message whose original `fileEncSha256` (which describes the expired
+  upload) was still enforced on the re-uploaded bytes, so the download failed its ciphertext digest check. The
+  returned media is now marked as re-uploaded: the digest check is skipped only when a 32-byte `fileSha256` is
+  there to take over, and the media-key MAC still applies. `MediaRetryResult` also carries the notification's
+  `messageSecret` when the phone populated it.
+- Changed: `reportUser`/`reportGroup`/`reportChannel` evidence now has the shape a captured, server-accepted
+  report has: the message's reporting tag goes under `<reporting><reporting_validation>` (`<reporting_tag id ts_s>`,
+  plus `<reporting_content>` and the `<content_validation>` token and key when the sender's token is known),
+  `<raw>` follows it, and the optional `localMessageType` is sent as `local_message_type`. The report-token key now
+  derives from the real bytes of a base64-stored message secret and uses the chat as receiver. Every report
+  carries a `wi_trace_id`, generated (16 random bytes, base64) when the caller gives none. The result also
+  carries the server's raw `response` node. Added the full `spam_flow` catalogue (`REPORT_FLOW_SURFACES`,
+  `ALL_REPORT_FLOWS`, 97 entry points; 19 are refused by the app's own check).
+- Added: `devices.update` and `contact.business` events - a device linked to or removed from an account (our own,
+  nested in `account_sync`, or a contact's, from a top-level `devices` notification; with the device list and
+  `dhash`), and a business contact's verified name changing (jid, trust level, certificate serial).
+- Changed: `simulateIncomingMessage` builds a realistic envelope: an uppercase-hex incoming id (not our own
+  `3EB0...` send id), a `messageContextInfo` with `deviceListMetadata` and a `messageSecret`, an
+  `extendedTextMessage` with `matchedText` for a line with a link, an optional `{ pushName }`, and it sends the
+  delivery and then the read receipt for the fabricated id. The receipts are built by an exported `simulatedReceipts`
+  helper covered by tests.
+- Fixed (VoIP): video orientation from signaling is applied in the frame-info direction and a rotation carried by a
+  picture's frame metadata is held for later pictures without it (a signaling change drops the stale one); H.264
+  pictures sent after a marker on the same RTP timestamp are no longer read as stragglers of the finished picture
+  and discarded, and the slices or fragments of a large, paced-out picture stay in one picture; a group call's
+  Allocate carries no subscriptions, so a roster-only change or a PID change on unchanged credentials no longer
+  re-sends it (the relay answered 452), while a new relay token still redials.
+- Proto: refreshed `proto/WAProto.proto` to WhatsApp Web `2.3000.1057172481` from the official export, plus the
+  `LIDMigrationMappingSyncPayload`/`LIDMigrationMapping` messages the LID migration sync above decodes.
 
 ## 1.5.0 - 2026-11-26
 - Fixed (serious): `client.sendEvent()` sent an event card's creation as a plain `type="text"` message

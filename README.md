@@ -634,6 +634,12 @@ await client.communities.create('Club') // + createGroup, linkGroup, unlinkGroup
 
 `group.update` events report joins, leaves, promotions, subject and setting changes.
 
+`groups.create` (and `communities.createGroup`) state who may later share the group's history with new members
+(`member_share_group_history_mode`, default `all_member_share`, optional last argument `'admin_share'`). A group's
+metadata shows it as `shareHistoryMode`, and `historyEnabled` says whether history sharing is on at all
+(`client.setGroupHistoryEnabled(jid, enabled)` changes that). When a member shares history after adding us it
+arrives as the `history.group` event (see the events table).
+
 ### Channels
 
 ```ts
@@ -722,6 +728,10 @@ await client.reportChannel(channelJid, { unfollow: true }) // …@newsletter
 await client.reportToAdmins(groupJid, m.id) // tells the admins about that message id ("reported messages")
 ```
 
+The report calls resolve with `{ reportId?, response }` (the server's raw answer; an error answer rejects).
+`flow` takes any `spam_flow` name from `ALL_REPORT_FLOWS` (97 entry points grouped by surface in `REPORT_FLOW_SURFACES`;
+the app's own check refuses 19 of them, so 78 are accepted). A `wi_trace_id` is added when you give none.
+
 ### Calls
 
 Voice and video, one to one, in groups and through call links ("rooms"), in both directions. Media can come from
@@ -779,8 +789,18 @@ await client.markChatRead(jid)
 await client.starMessage(m.key)
 await client.deleteChat(jid) // clearChat, deleteMessageForMe
 await client.addLabel({ id: '1', name: 'Customers', color: 3 }) // then labelChat(jid, '1'), labelMessage(jid, '1', messageId)
+await client.customChatList('42', 'Work') // a custom chat list (filter pill); same upsert key space as labels
+await client.labelChats([
+	{ jid, labelId: '42', labeled: true },
+	{ jid, labelId: '1', labeled: false },
+]) // one patch for all
+const { syncState, labels, memberships } = client.getChatLabels() // custom lists and the chats on them
 await client.setChatEphemeral(jid, 86400)
 ```
+
+`addLabel` replaces the whole label, so pass every field you want to keep (`color`, `predefinedId`, `orderIndex`, `isActive`, `type`, `isImmutable`, `muteEndTimeMs`). `type` takes one of the 21 `ChatListType` names (`CHAT_LIST_TYPES`); an unknown name throws instead of being dropped.
+
+`labelChats` sends all changes as one app-state patch and rejects two changes for the same chat and label before sending anything. `getChatLabels()` reads the custom lists (not the built-in ones such as unread or groups) and which chats carry them (labels ordered by their `orderIndex`; a separate `label_reordering` action is not folded in); the copy is stored next to the app-state collection, so it survives a restart. Look at `syncState` first: `uninitialized` means there is no trustworthy copy yet (a store from before this existed stays there until `await client.rebuildChatLabels()` downloads the `regular` collection again), `partial` that a rebuild stopped before its last page or the collection failed its integrity check, `synced` that the lists are current. Changes arrive as the `labels.update` event.
 
 They need the phone to have shared the app-state keys once: `await client.waitForAppState()`.
 
@@ -795,9 +815,14 @@ They need the phone to have shared the app-state keys once: `await client.waitFo
 | `group.update` | a group changed: members, subject, settings |
 | `call` | calls and everything inside a call (`offer`, `accept`, `terminate`, `group_update`, `video`, `user_action`, …) |
 | `chat.update`, `contact.update` | a chat was muted / archived / pinned / read on another device; a saved name changed |
+| `labels.update` | the custom chat lists or their chats changed: the whole `getChatLabels()` view (`{ syncState, labels, memberships }`) |
 | `channel.status` | a channel status or a reaction / edit / revoke of one |
-| `message.unavailable` | `{ key, reason, kind?, timestamp?, pushName? }`: a message with no content for this device, e.g. a **view-once** photo (`reason: 'view_once'`); only the phone can open it, nothing can be asked for again |
+| `message.unavailable` | `{ key, reason, kind?, timestamp?, pushName? }`: a message with no content for this device, e.g. a **view-once** photo (`reason: 'view_once'`), or a Meta AI reply this device cannot open (`reason: 'bot'`, e.g. after a restart; once per stanza); only the phone can open the former, nothing can be asked for again |
 | `history` | a chunk of chat history the phone sent after linking |
+| `history.full-sync-response` | the phone's answer to `requestFullHistorySync`: `{ requestId?, stanzaId?, responseCode? }` (`REQUEST_SUCCESS`, `DECLINED_SHARING_HISTORY`, ...); the history follows as `history` chunks |
+| `devices.update` | a device was linked to or removed from an account: `{ jid, dhash?, devices, timestamp? }`, for our own account and for contacts |
+| `contact.business` | a business contact's verified name changed: `{ jid, verifiedLevel?, serial?, timestamp? }` |
+| `history.group` | a member shared the group's recent messages with us after we were added: `{ group, sender, bundleId, metadata, messages, associated, comments, pinned, skipped }`, already checked (sender is a member allowed to share, ids and group match, limits); nothing is stored for you. `client.readGroupHistory(msg)` does the same on demand and rejects with a `GroupHistoryRejectedError` |
 | `app-state`, `notification` | raw app-state changes and any other server notification |
 | `qr`, `pairing-code`, `paired`, `open`, `close` | the individual connection events (the `connection` event carries the same) |
 
@@ -858,7 +883,8 @@ points at the newest one. Big files rotate, runs older than a day are compressed
   network addresses, but only fetch URLs you trust.
 - **One process per account.** Two processes using the same `authDir` fight over the session.
 - **Handle errors.** Wrap handlers in `try/catch` (a thrown error in a listener is yours to handle) and expect `AntiBanError`
-  when limits are on.
+  when limits are on. A request that is still waiting when the connection drops rejects at once with `ConnectionClosedError`;
+  the server may or may not have applied it, so read the state back before you retry a write.
 
 ## Development
 

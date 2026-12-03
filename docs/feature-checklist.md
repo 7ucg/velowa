@@ -20,7 +20,7 @@ This file is kept for the mapping from reference JS to area, not as a live statu
 | Interop, managed accounts | Socket/interop.js (566), managed-account.js (214) | |
 | Mex / GraphQL | Socket/mex.js, graphql.js (915) | query ids: from the WhatsApp Web build |
 | Interactive messages | Socket/interactive-handler.js (579) | |
-| History sync | Utils/history.js, group-history.js | |
+| History sync | Utils/history.js, group-history.js | shipped since: on-demand full sync request and the receive side of group history (see README); sending a group history bundle is not built |
 | Signal, pre-key management, identity change | Signal/, Utils/signal, pre-key-manager, identity-change-handler | |
 | Auth state | Utils/auth-utils, use-multi-file-auth-state | |
 | Antiban / fingerprint | antiban.js, Utils/browser-utils | shipped since; see README |
