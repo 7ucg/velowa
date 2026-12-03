@@ -782,6 +782,12 @@ pub struct VideoPipeline {
     recv_streams: SrtpRecvStreams,
     depacketizer: H264Depacketizer,
     frame_orientation: Option<(u32, Option<u8>)>,
+    /// Whether the held rotation was carried by the picture's own frame-info extension rather than
+    /// inherited. A signaling change invalidates inheritance but must not blank metadata that the
+    /// peer sent for a picture still being reassembled.
+    frame_orientation_explicit: bool,
+    /// Whether the next picture without the extension may keep the rotation held for the last one.
+    inherit_frame_orientation: bool,
     /// SSRC whose fragments the depacketizer currently holds, once one has authenticated.
     ///
     /// The receive table tracks several SSRCs so a renumbering peer keeps its own rollover counter
@@ -948,6 +954,8 @@ impl VideoPipeline {
             recv_streams: SrtpRecvStreams::default(),
             depacketizer: H264Depacketizer::default(),
             frame_orientation: None,
+            frame_orientation_explicit: false,
+            inherit_frame_orientation: true,
             depacketizer_ssrc: None,
             retired_ssrcs: Vec::new(),
             contender_ssrc: None,
@@ -1140,6 +1148,25 @@ impl VideoPipeline {
         self.contender_ssrc = None;
         self.packets_since_stream_change = 0;
         self.retired_ssrc_run = 0;
+    }
+
+    /// Drop the rotation held for the stream because the signaling orientation it stands in for
+    /// changed.
+    ///
+    /// A picture still being reassembled keeps a rotation its own extension carried, since that is
+    /// the peer's word and not a guess. An inherited one is blanked and later pictures stop
+    /// inheriting, so the new signaling value takes over instead of the stale rotation.
+    pub(crate) fn clear_frame_orientation(&mut self) {
+        if self.depacketizer.holds_partial() {
+            if !self.frame_orientation_explicit
+                && let Some((_, orientation)) = self.frame_orientation.as_mut()
+            {
+                *orientation = None;
+            }
+            self.inherit_frame_orientation = false;
+        } else {
+            self.frame_orientation = None;
+        }
     }
 
     pub(crate) fn reset_depacketizer(&mut self) {
@@ -1443,10 +1470,26 @@ impl VideoPipeline {
                 Some((timestamp, ref mut orientation)) if timestamp == picture => {
                     if rotation.is_some() {
                         *orientation = rotation;
+                        self.frame_orientation_explicit = true;
+                        self.inherit_frame_orientation = true;
                     }
                 }
                 Some((timestamp, _)) if (picture.wrapping_sub(timestamp) as i32) <= 0 => {}
-                _ => self.frame_orientation = Some((picture, rotation)),
+                // A peer leaves the extension off some pictures while its camera stays where it
+                // was, so a new picture without one keeps the rotation the last one carried.
+                // Falling back to the `<video>` stanza there instead made the picture swap
+                // between the two sources twice a second.
+                held => {
+                    self.frame_orientation_explicit = rotation.is_some();
+                    let rotation = rotation.or_else(|| {
+                        self.inherit_frame_orientation
+                            .then_some(held)
+                            .flatten()
+                            .and_then(|(_, rotation)| rotation)
+                    });
+                    self.inherit_frame_orientation = true;
+                    self.frame_orientation = Some((picture, rotation));
+                }
             }
         }
         let mut completed = Vec::with_capacity(if first.is_some() { 2 } else { 0 });
@@ -2504,8 +2547,8 @@ mod tests {
         let packet = protect_srtp_packet(&tx.send_keys, &header, 0, WARP_MI_TAG_LEN, &[0x65, 0x88]);
         assert_eq!(
             rx.unprotect_video_packet(&packet).unwrap().1[0].2,
-            None,
-            "an absent extension must not inherit the previous camera rotation"
+            Some(3),
+            "a picture without the extension keeps the rotation the last one carried"
         );
     }
 
@@ -2538,6 +2581,130 @@ mod tests {
         assert_eq!(send(3, 12, 21_000), vec![(21_000, au, Some(3))]);
     }
 
+    /// A peer that leaves the frame-info extension off some pictures has not moved its camera, so
+    /// those pictures must read the rotation the last one carried. Handing back `None` there made
+    /// the sink fall back to signaling, which flipped the picture between two sources.
+    #[test]
+    fn pictures_without_the_extension_hold_the_last_rotation() {
+        let key = [42u8; 32];
+        let a = "111111111111111:0@lid";
+        let b = "222222222222222:0@lid";
+        let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
+        let mut rx = VideoPipeline::new(&video_params(&key, b, a)).unwrap();
+        let mut send = |info: Option<u8>| {
+            let mut header = tx.rtp.next_video_packet(true, info.unwrap_or(0));
+            if info.is_none() {
+                header.video_extension = None;
+            }
+            let packet =
+                protect_srtp_packet(&tx.send_keys, &header, 0, WARP_MI_TAG_LEN, &[0x65, 0x88]);
+            let completed = rx.unprotect_video_packet(&packet).unwrap().1;
+            assert_eq!(completed.len(), 1);
+            completed[0].2
+        };
+        assert_eq!(send(None), None, "nothing has been carried to hold yet");
+        for info in [Some(3), None, Some(3), None, None, Some(3)] {
+            assert_eq!(send(info), Some(3), "info={info:?}");
+        }
+        assert_eq!(send(Some(0)), Some(0), "a real turn shows at once");
+        assert_eq!(send(None), Some(0), "and is held from then on");
+    }
+
+    /// Feed one fragment of a multi-packet picture, optionally without the extension, and return
+    /// the completed pictures' rotations.
+    fn send_fragment(
+        tx: &mut VideoPipeline,
+        rx: &mut VideoPipeline,
+        timestamp: u32,
+        marker: bool,
+        info: Option<u8>,
+        fragment: bool,
+    ) -> Vec<Option<u8>> {
+        let mut header = tx.rtp.next_video_packet(marker, info.unwrap_or(0));
+        header.timestamp = timestamp;
+        if info.is_none() {
+            header.video_extension = None;
+        }
+        // A whole picture in one NAL, or one fragment of a two-fragment NAL.
+        let payload: &[u8] = match (fragment, marker) {
+            (false, _) => &[0x65, 0x88],
+            (true, true) => &[0x7c, 0x45, 0x99],
+            (true, false) => &[0x7c, 0x85, 0x88],
+        };
+        let packet = protect_srtp_packet(&tx.send_keys, &header, 0, WARP_MI_TAG_LEN, payload);
+        rx.unprotect_video_packet(&packet)
+            .unwrap()
+            .1
+            .into_iter()
+            .map(|(_, _, rotation)| rotation)
+            .collect()
+    }
+
+    /// A signaling change drops the rotation held between pictures, because the stream may have
+    /// turned and the held value says nothing about the new posture.
+    #[test]
+    fn signaling_change_replaces_held_frame_rotation() {
+        let key = [42u8; 32];
+        let a = "111111111111111:0@lid";
+        let b = "222222222222222:0@lid";
+        let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
+        let mut rx = VideoPipeline::new(&video_params(&key, b, a)).unwrap();
+        assert_eq!(
+            send_fragment(&mut tx, &mut rx, 0, true, Some(3), false),
+            [Some(3)]
+        );
+        assert_eq!(
+            send_fragment(&mut tx, &mut rx, 6000, true, None, false),
+            [Some(3)]
+        );
+        rx.clear_frame_orientation();
+        assert_eq!(
+            send_fragment(&mut tx, &mut rx, 12_000, true, None, false),
+            [None],
+            "the sink falls back to the new signaling value"
+        );
+    }
+
+    /// A signaling change that lands in the middle of a picture must not take back rotation that
+    /// picture's own extension carried, but must stop an inherited one from outliving it.
+    #[test]
+    fn signaling_change_keeps_unfinished_picture_rotation() {
+        let key = [42u8; 32];
+        let a = "111111111111111:0@lid";
+        let b = "222222222222222:0@lid";
+        let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
+        let mut rx = VideoPipeline::new(&video_params(&key, b, a)).unwrap();
+
+        // Explicit: the first fragment carries rotation 1, then signaling changes.
+        assert!(send_fragment(&mut tx, &mut rx, 0, false, Some(1), true).is_empty());
+        rx.clear_frame_orientation();
+        assert_eq!(
+            send_fragment(&mut tx, &mut rx, 0, true, None, true),
+            [Some(1)]
+        );
+
+        // Inherited: the picture began without an extension and held rotation 1 from the last one.
+        assert!(send_fragment(&mut tx, &mut rx, 6000, false, None, true).is_empty());
+        rx.clear_frame_orientation();
+        assert_eq!(
+            send_fragment(&mut tx, &mut rx, 6000, true, None, true),
+            [None]
+        );
+        assert_eq!(
+            send_fragment(&mut tx, &mut rx, 12_000, true, None, false),
+            [None],
+            "later pictures stop inheriting too"
+        );
+        assert_eq!(
+            send_fragment(&mut tx, &mut rx, 18_000, true, Some(2), false),
+            [Some(2)]
+        );
+        assert_eq!(
+            send_fragment(&mut tx, &mut rx, 24_000, true, None, false),
+            [Some(2)]
+        );
+    }
+
     #[test]
     fn frame_orientation_preserves_presence_across_fragments_and_rejects_forgery() {
         let key = [42u8; 32];
@@ -2549,7 +2716,8 @@ mod tests {
             (Some(0), None, Some(0)),
             (None, Some(3), Some(3)),
             (Some(1), Some(1), Some(1)),
-            (None, None, None),
+            // The previous picture's rotation holds.
+            (None, None, Some(1)),
         ]
         .into_iter()
         .enumerate()

@@ -982,6 +982,16 @@ impl VideoPlaneState {
     }
 }
 
+/// A `<video device_orientation>` as the frame-info rotation bits [`VideoFrame::orientation`]
+/// carries.
+///
+/// The two count quarter turns in opposite directions: WhatsApp's sender writes Rotate90 as
+/// bits 3 and Rotate270 as bits 1, while the signaling value counts the other way. 0 and 2
+/// read the same either way.
+fn device_orientation_as_frame_rotation(device_orientation: u8) -> u8 {
+    device_orientation.wrapping_neg() & 0x03
+}
+
 /// Add one packet's reassembly counters to the call's totals. Taken per packet rather than read from
 /// the pipeline at report time because the video plane can be rebuilt mid-call, and its counters
 /// with it.
@@ -1179,8 +1189,9 @@ pub struct CallEngine {
     foreign_audio_factory: Option<Box<dyn ForeignAudioCodecFactory>>,
     // Media plane (None = control plane only, e.g. esp32).
     media: Option<MediaState>,
-    /// Peer device orientation (0..3, ×90°) from the last `<video device_orientation>`; stamped on
-    /// every reassembled inbound AU so the sink can rotate.
+    /// Peer device orientation (0..3, ×90°) from the last `<video device_orientation>`. It is
+    /// stamped, read in the frame-info direction, on a picture only while the stream has carried
+    /// no frame metadata of its own, so the sink can still rotate.
     peer_video_orientation: u8,
     /// Forward error correction for our video in a 1:1 call. Group calls send none.
     video_fec: VideoFecConfig,
@@ -1539,7 +1550,7 @@ impl CallEngine {
         };
         group.mixer.retain(group.registry.active_participant_ids());
         self.group = Some(group);
-        self.commit_group_allocate(now, relay_refresh, true)?;
+        self.commit_group_allocate(now, relay_refresh)?;
         self.sync_group_epoch()?;
         Ok(())
     }
@@ -1602,12 +1613,6 @@ impl CallEngine {
             // reject it before the authoritative transaction commits.
             return Err(GroupMediaError::Pipeline.into());
         }
-        let previous_pids = self
-            .group
-            .as_ref()
-            .ok_or(GroupMediaError::Pipeline)?
-            .registry
-            .active_pids();
         let previous_devices = self
             .group
             .as_ref()
@@ -1706,8 +1711,6 @@ impl CallEngine {
             group
                 .foreign_participants
                 .retain(|participant| active.contains(participant));
-            let current_pids = group.registry.active_pids();
-            let subscriptions_changed = current_pids != previous_pids;
             let current_devices = group.registry.active_device_ids();
             let participant_added = update.media == "video"
                 && current_devices
@@ -1721,12 +1724,12 @@ impl CallEngine {
                 // an IDR even when no locally queued video happened to require purging.
                 self.require_video_keyframe();
             }
-            self.commit_group_allocate(now, relay_refresh, subscriptions_changed)?;
+            self.commit_group_allocate(now, relay_refresh)?;
             self.sync_group_epoch()?;
         } else if advances_relay {
             // A committed relay refresh can carry an already-processed roster transaction.
             // Reallocate/reconnect only; do not replay membership, media-mode or key-epoch effects.
-            self.commit_group_allocate(now, relay_refresh, false)?;
+            self.commit_group_allocate(now, relay_refresh)?;
         }
         if advances_relay {
             self.group
@@ -1798,11 +1801,13 @@ impl CallEngine {
         Ok(stream_ssrcs)
     }
 
+    /// Re-allocates only when the relay material itself changed. A roster change deliberately takes no
+    /// argument here: velowa's group Allocate carries no subscriptions and no participant count, so a new
+    /// PID cannot change its bytes (see `stun::build_wasm_group_stun_allocate_request`).
     fn commit_group_allocate(
         &mut self,
         now: Millis,
         relay_refresh: Option<GroupRelayRefresh>,
-        subscriptions_changed: bool,
     ) -> Result<(), GroupMediaError> {
         let mut reconnect = None;
         let relay_material_changed = relay_refresh.as_ref().is_some_and(|refresh| {
@@ -1813,7 +1818,6 @@ impl CallEngine {
         });
         // WhatsApp Web allocates once per relay and never again for roster changes; a second Allocate on the
         // same credentials is answered with 452. Subscriptions are not part of its Allocate at all.
-        let _ = subscriptions_changed;
         if !relay_material_changed {
             return Ok(());
         }
@@ -2320,10 +2324,17 @@ impl CallEngine {
         }
     }
 
-    /// Record the peer's device orientation (0..3, ×90°) from a `<video>` stanza; stamped on every
-    /// subsequently reassembled inbound AU.
+    /// Record the peer's device orientation (0..3, ×90°) from a `<video>` stanza. It is stamped on
+    /// pictures that carry no frame metadata, and a change drops the rotation held from earlier
+    /// ones so the new value is not shadowed by a stale one.
     pub fn set_peer_video_orientation(&mut self, orientation: u8) {
-        self.peer_video_orientation = orientation & 0x03;
+        let orientation = orientation & 0x03;
+        if self.peer_video_orientation != orientation
+            && let Some(video) = self.media.as_mut().and_then(|media| media.video.as_mut())
+        {
+            video.pipe.clear_frame_orientation();
+        }
+        self.peer_video_orientation = orientation;
     }
 
     /// Record orientation for one authenticated group participant/device.
@@ -2331,9 +2342,13 @@ impl CallEngine {
         let Some(group) = self.group.as_mut() else {
             return;
         };
-        group
-            .video_orientations
-            .insert(participant, orientation & 0x03);
+        let orientation = orientation & 0x03;
+        group.registry.signaling_orientation_changed(
+            &participant,
+            orientation,
+            &group.video_orientations,
+        );
+        group.video_orientations.insert(participant, orientation);
     }
 
     /// Begin the media session with separate monotonic and Unix clocks. RTCP scheduling must not
@@ -3246,7 +3261,11 @@ impl CallEngine {
                             self.outbox.push_back(Output::VideoPlayout(VideoFrame {
                                 data: au,
                                 keyframe,
-                                orientation: orientation.unwrap_or(self.peer_video_orientation),
+                                orientation: orientation.unwrap_or_else(|| {
+                                    device_orientation_as_frame_rotation(
+                                        self.peer_video_orientation,
+                                    )
+                                }),
                                 sender: None,
                                 device: None,
                                 pid: None,
@@ -3801,7 +3820,8 @@ impl CallEngine {
                 self.outbox.push_back(Output::VideoPlayout(VideoFrame {
                     data: access_unit,
                     keyframe,
-                    orientation: frame_orientation.unwrap_or(orientation),
+                    orientation: frame_orientation
+                        .unwrap_or_else(|| device_orientation_as_frame_rotation(orientation)),
                     sender: Some(video.user_jid.clone()),
                     device: Some(video.device_jid.clone()),
                     pid: video.pid,
@@ -5934,8 +5954,13 @@ mod encoded_tests {
         );
     }
 
+    // velowa's group Allocate carries no participant subscriptions (see
+    // `build_wasm_group_stun_allocate_request`: the relay answers 452 when they are attached), so a
+    // roster-only update has nothing to rebuild. Re-sending the Allocate with the new PID
+    // list would be the naive reaction; doing that here would only earn a 452 on credentials the relay already accepted. The
+    // roster still has to land in the registry, because that is what the media path routes by.
     #[test]
-    fn roster_only_group_update_rebuilds_cached_relay_subscriptions() {
+    fn roster_only_group_update_commits_the_roster_without_a_second_allocate() {
         let mut engine =
             CallEngine::new(config(), Box::new(SequentialTxIds::new())).expect("direct engine");
         engine
@@ -5966,22 +5991,24 @@ mod encoded_tests {
             "the update intentionally reuses relay state"
         );
 
+        let allocation_before = engine.allocate.clone();
         engine
             .apply_group_update(1, &update)
             .expect("apply roster-only update");
-        let allocation = drain(&mut engine)
-            .into_iter()
-            .find_map(|output| match output {
-                Output::Transmit(packet) => Some(packet),
-                _ => None,
-            })
-            .expect("updated allocation");
-        let subscriptions = stun::create_wasm_group_receiver_subscriptions(&[2, 3]);
         assert!(
-            allocation
-                .windows(subscriptions.len())
-                .any(|window| window == subscriptions),
-            "the refreshed allocation must subscribe to the complete current PID roster"
+            drain(&mut engine)
+                .iter()
+                .all(|output| !matches!(output, Output::Transmit(_))),
+            "a roster change must not re-send the group Allocate, which carries no roster"
+        );
+        assert_eq!(
+            engine.allocate, allocation_before,
+            "the cached Allocate is untouched by a roster-only update"
+        );
+        assert_eq!(
+            engine.group.as_ref().unwrap().registry.active_pids(),
+            [2, 3],
+            "the new participant is still routed to even though nothing is re-subscribed"
         );
     }
 
@@ -6073,6 +6100,8 @@ mod encoded_tests {
         );
     }
 
+    // The roster is committed in the registry and the replacement Allocate is subscription-free
+    // (no re-subscription to the committed PIDs, which WhatsApp Web does not do either).
     #[test]
     fn committed_relay_only_refresh_migrates_media_without_replaying_the_roster() {
         let mut engine = group_engine();
@@ -6149,12 +6178,14 @@ mod encoded_tests {
                 _ => None,
             })
             .expect("replacement allocate");
+        // The replacement Allocate is the same subscription-free shape as the first one; the
+        // committed PID0/3 roster lives in the registry (asserted above), not on the wire.
         let subscriptions = stun::create_wasm_group_receiver_subscriptions(&[0, 3]);
         assert!(
-            allocation
+            !allocation
                 .windows(subscriptions.len())
                 .any(|window| window == subscriptions),
-            "new credentials retain the complete committed PID0/3 subscription"
+            "the replacement Allocate must not carry PID subscriptions, the relay answers 452"
         );
         assert_eq!(
             engine.allocate_deadline, NEVER,
@@ -6185,8 +6216,11 @@ mod encoded_tests {
         );
     }
 
+    // WhatsApp Web opens a fresh channel for every new relay token because the relay accepts one
+    // Allocate per transport, so velowa redials even when the coordinates are unchanged (reusing
+    // the old socket is not an option). Re-sending on the old transport would be answered with 452.
     #[test]
-    fn group_relay_credential_refresh_rearms_allocation_on_the_same_endpoint() {
+    fn group_relay_credential_refresh_redials_the_same_endpoint_and_rearms_allocation() {
         let mut engine = group_engine();
         engine.start(0, 1_700_000_000_000);
         let _ = drain(&mut engine);
@@ -6218,14 +6252,28 @@ mod encoded_tests {
                 .any(|output| matches!(output, Output::Transmit(_))),
             "the credential refresh must emit a replacement allocation"
         );
+        let same_endpoint = engine.relay_addr;
+        let reconnect_index = outputs
+            .iter()
+            .position(|output| {
+                matches!(output, Output::ReconnectRelay(endpoint) if *endpoint == same_endpoint)
+            })
+            .expect("a new token needs a fresh transport on the same endpoint");
+        let allocate_index = outputs
+            .iter()
+            .position(|output| matches!(output, Output::Transmit(_)))
+            .expect("replacement allocation");
         assert!(
-            !outputs
-                .iter()
-                .any(|output| matches!(output, Output::ReconnectRelay(_))),
-            "unchanged relay coordinates must not reconnect the socket"
+            reconnect_index < allocate_index,
+            "the shell must redial before sending the replacement allocate"
+        );
+        assert_eq!(
+            engine.allocate_deadline, NEVER,
+            "the redial must not consume the allocation response budget"
         );
 
-        engine.handle_input(2_000 + ALLOCATE_TIMEOUT_MS, Input::Timeout);
+        engine.relay_reconnected(3_000);
+        engine.handle_input(3_000 + ALLOCATE_TIMEOUT_MS, Input::Timeout);
         assert!(
             drain(&mut engine)
                 .iter()
@@ -6293,8 +6341,12 @@ mod encoded_tests {
         );
     }
 
+    // A PID change on unchanged credentials must leave the healthy allocation alone: velowa's
+    // group Allocate has no subscriptions to refresh, so there is nothing to send, acknowledge or
+    // time out. Tracking a subscription-refresh ACK and deadline here would be the naive design; arming a fatal
+    // timeout for a request that is never sent would tear down a working call.
     #[test]
-    fn roster_only_pid_change_tracks_subscription_refresh_ack_and_timeout() {
+    fn roster_only_pid_change_leaves_the_healthy_allocation_and_deadline_alone() {
         let mut engine = group_engine();
         engine.start(0, 1_700_000_000_000);
         let _ = drain(&mut engine);
@@ -6329,13 +6381,21 @@ mod encoded_tests {
 
         assert!(
             engine.is_allocated(),
-            "subscription refreshes must not gate an already healthy media allocation"
+            "a roster change must not gate an already healthy media allocation"
         );
         assert!(
             drain(&mut engine)
                 .iter()
-                .any(|output| matches!(output, Output::Transmit(_))),
-            "new remote PIDs still require an updated group Allocate"
+                .all(|output| !matches!(output, Output::Transmit(_))),
+            "new remote PIDs do not require an updated group Allocate, it carries no roster"
+        );
+        assert_eq!(
+            engine.group.as_ref().unwrap().registry.active_pids(),
+            [2, 3]
+        );
+        assert_eq!(
+            engine.allocate_deadline, NEVER,
+            "no Allocate is outstanding, so no deadline may be armed"
         );
         let refresh_success = allocation_success(&engine);
         engine.handle_input(2_001, Input::RelayPacket(&refresh_success));
@@ -6343,14 +6403,14 @@ mod encoded_tests {
             drain(&mut engine)
                 .iter()
                 .all(|output| !matches!(output, Output::Event(CallEvent::RelayAllocated))),
-            "a subscription-only ACK must not re-announce the already active allocation"
+            "a late ACK must not re-announce the already active allocation"
         );
         engine.handle_input(2_000 + ALLOCATE_TIMEOUT_MS, Input::Timeout);
         assert!(
             drain(&mut engine)
                 .iter()
                 .all(|output| !matches!(output, Output::Event(CallEvent::RelayAllocateTimedOut))),
-            "the matching subscription refresh ACK clears its deadline"
+            "a roster-only update must not arm an allocation timeout"
         );
 
         let mut unacked = update;
@@ -6378,13 +6438,19 @@ mod encoded_tests {
         engine
             .apply_group_update(3_000, &unacked)
             .expect("second PID refresh");
-        let _ = drain(&mut engine);
+        assert!(
+            drain(&mut engine)
+                .iter()
+                .all(|output| !matches!(output, Output::Transmit(_))),
+            "a second PID change is equally silent on the wire"
+        );
+        assert!(engine.is_allocated());
         engine.handle_input(3_000 + ALLOCATE_TIMEOUT_MS, Input::Timeout);
         assert!(
             drain(&mut engine)
                 .iter()
-                .any(|output| matches!(output, Output::Event(CallEvent::RelayAllocateTimedOut))),
-            "a lost subscription refresh must retain the allocation timeout safety net"
+                .all(|output| !matches!(output, Output::Event(CallEvent::RelayAllocateTimedOut))),
+            "there is no refresh to lose, so a PID change can never time the allocation out"
         );
     }
 
@@ -9925,7 +9991,8 @@ mod tests {
         for has_frame_info in [true, false] {
             let (mut eng, epoch) = group_engine(true);
             let peer_device = PEER_LID.parse::<Jid>().expect("peer JID");
-            eng.set_participant_video_orientation(peer_device.clone(), 2);
+            // Signaling's 1 is frame rotation 3.
+            eng.set_participant_video_orientation(peer_device.clone(), 1);
             let mut peer = group_peer_video(&epoch);
             let packet = peer
                 .protect_video(&video_au(100))
@@ -9947,8 +10014,113 @@ mod tests {
                 device: Some(device),
                 pid: Some(2),
                 ..
-            }) if *sender == peer_user && *device == peer_device && *orientation == if has_frame_info { 0 } else { 2 }
+            }) if *sender == peer_user && *device == peer_device && *orientation == if has_frame_info { 0 } else { 3 }
         )));
+        }
+    }
+
+    /// Send one single-packet picture from the peer, with or without the frame-info extension, and
+    /// return the orientation the sink is handed. The group variant routes through the registry's
+    /// receiver, the 1:1 variant through the engine's own video plane.
+    fn played_orientation(
+        eng: &mut CallEngine,
+        peer: &mut VideoPipeline,
+        key: &[u8],
+        with_frame_info: bool,
+    ) -> u8 {
+        let packet = peer.protect_video(&video_au(100)).pop().unwrap();
+        let packet = if with_frame_info {
+            packet
+        } else {
+            without_video_frame_info(&packet, key)
+        };
+        eng.handle_input(1, Input::RelayPacket(&packet));
+        let frames: Vec<_> = drain(eng)
+            .0
+            .into_iter()
+            .filter_map(|output| match output {
+                Output::VideoPlayout(frame) => Some(frame),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames.len(), 1);
+        frames[0].orientation
+    }
+
+    /// Set the signaling orientation on whichever kind of call `group` selects.
+    fn signal_orientation(eng: &mut CallEngine, group: bool, orientation: u8) {
+        if group {
+            let peer = PEER_LID.parse::<Jid>().expect("peer JID");
+            eng.set_participant_video_orientation(peer, orientation);
+        } else {
+            eng.set_peer_video_orientation(orientation);
+        }
+    }
+
+    /// A stream that has carried frame metadata holds that rotation for pictures without it. When
+    /// signaling then changes, the held rotation is stale evidence about the old posture, so the
+    /// next extension-less picture must read the new value (in the frame-info direction) rather
+    /// than the old rotation; a repeat of the same value must change nothing.
+    #[test]
+    fn signaling_change_replaces_held_frame_rotation() {
+        for group in [false, true] {
+            let (mut eng, key) = if group {
+                let (mut eng, epoch) = group_engine(true);
+                signal_orientation(&mut eng, true, 1);
+                (eng, epoch.to_vec())
+            } else {
+                let mut eng = engine(true);
+                assert!(eng.enable_video());
+                signal_orientation(&mut eng, false, 1);
+                (eng, (0..32).collect())
+            };
+            let mut peer = if group {
+                group_peer_video(&key)
+            } else {
+                peer_video_pipe()
+            };
+            assert_eq!(played_orientation(&mut eng, &mut peer, &key, true), 0);
+            signal_orientation(&mut eng, group, 1);
+            assert_eq!(
+                played_orientation(&mut eng, &mut peer, &key, false),
+                0,
+                "group={group}: an unchanged signaling value keeps the held rotation"
+            );
+            signal_orientation(&mut eng, group, 3);
+            assert_eq!(
+                played_orientation(&mut eng, &mut peer, &key, false),
+                1,
+                "group={group}: signaling's 3 reads as frame rotation 1 once the hold is dropped"
+            );
+        }
+    }
+
+    /// Rotation the peer sends after a signaling change is metadata, not a guess, so it is held for
+    /// the pictures that follow it instead of being shadowed by the new signaling value.
+    #[test]
+    fn rotation_received_after_signaling_is_held_for_the_next_picture() {
+        for group in [false, true] {
+            let (mut eng, key) = if group {
+                let (eng, epoch) = group_engine(true);
+                (eng, epoch.to_vec())
+            } else {
+                let mut eng = engine(true);
+                assert!(eng.enable_video());
+                (eng, (0..32).collect())
+            };
+            let mut peer = if group {
+                group_peer_video(&key)
+            } else {
+                peer_video_pipe()
+            };
+            signal_orientation(&mut eng, group, 1);
+            assert_eq!(played_orientation(&mut eng, &mut peer, &key, false), 3);
+            assert_eq!(played_orientation(&mut eng, &mut peer, &key, true), 0);
+            assert_eq!(
+                played_orientation(&mut eng, &mut peer, &key, false),
+                0,
+                "group={group}"
+            );
         }
     }
 
@@ -12404,7 +12576,9 @@ mod tests {
         eng.set_peer_video_orientation(3);
         let mut peer = peer_video_pipe();
         let key: Vec<u8> = (0..32).collect();
-        for has_frame_info in [true, false, true] {
+        // Signaling's 3 reads as frame rotation 1; once a picture has carried metadata, a later one
+        // without it holds that rotation instead of reverting to signaling.
+        for (has_frame_info, expected) in [(false, 1), (true, 0), (false, 0)] {
             let packet = peer.protect_video(&video_au(100)).pop().unwrap();
             let packet = if has_frame_info {
                 packet
@@ -12421,7 +12595,10 @@ mod tests {
                 })
                 .collect();
             assert_eq!(frames.len(), 1);
-            assert_eq!(frames[0].orientation, if has_frame_info { 0 } else { 3 });
+            assert_eq!(
+                frames[0].orientation, expected,
+                "frame info: {has_frame_info}"
+            );
         }
     }
 
@@ -12436,7 +12613,8 @@ mod tests {
         let keys = e2e_srtp::derive_e2e_keys(&key, &ssrc::format_e2e_srtp_participant_id(PEER_LID))
             .unwrap();
         let au = video_au(100);
-        for info in [Some(3u8), Some(0), None] {
+        // The extension-less picture runs first: once one carried a rotation, later ones hold it.
+        for info in [None, Some(3u8), Some(0)] {
             let packet = peer.protect_video(&au).pop().unwrap();
             let mut header = parse_rtp_header(&packet).unwrap();
             let start = rtp::rtp_header_byte_length(&packet).unwrap();
@@ -12461,7 +12639,8 @@ mod tests {
                 .collect();
             assert_eq!(frames.len(), 1);
             assert_eq!(frames[0].data, au);
-            assert_eq!(frames[0].orientation, info.unwrap_or(1));
+            // Signaling's 1 reads as frame rotation 3.
+            assert_eq!(frames[0].orientation, info.unwrap_or(3));
         }
     }
 

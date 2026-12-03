@@ -207,6 +207,39 @@ impl GroupMediaRegistry {
         Ok(())
     }
 
+    /// Invalidate the rotation held for every receiver whose effective signaling orientation
+    /// would change if `participant` took `orientation`.
+    ///
+    /// A device entry wins over its user's entry, so a user-level change only reaches the
+    /// receivers that have no device-specific orientation of their own.
+    pub(crate) fn signaling_orientation_changed(
+        &mut self,
+        participant: &Jid,
+        orientation: u8,
+        orientations: &HashMap<Jid, u8>,
+    ) {
+        for receiver in self.receivers.values_mut() {
+            let old = orientations
+                .get(&receiver.device_jid)
+                .or_else(|| orientations.get(&receiver.user_jid))
+                .copied()
+                .unwrap_or_default();
+            let new = if receiver.device_jid == *participant
+                || (receiver.user_jid == *participant
+                    && !orientations.contains_key(&receiver.device_jid))
+            {
+                orientation
+            } else {
+                old
+            };
+            if old != new
+                && let Some(video) = receiver.video.as_mut()
+            {
+                video.clear_frame_orientation();
+            }
+        }
+    }
+
     pub fn roster_transaction(&self) -> Option<u32> {
         self.roster_transaction
     }

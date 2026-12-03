@@ -292,7 +292,7 @@ fn normalized_pids(participant_pids: &[u32]) -> Vec<u32> {
     pids
 }
 
-/// Inputs for a group relay Allocate with participant subscriptions.
+/// Inputs for a group relay Allocate.
 pub struct WasmGroupStunAllocateRequest<'a> {
     pub transaction_id: &'a [u8; 12],
     pub relay_token: &'a [u8],
@@ -301,6 +301,10 @@ pub struct WasmGroupStunAllocateRequest<'a> {
     pub stream_ssrcs: &'a [u32; 9],
     pub app_data_ssrc: u32,
     pub hbh_fec_ssrcs: &'a [u32; 2],
+    /// Accepted and deliberately ignored: velowa attaches no subscriptions and no participant count to a
+    /// group Allocate, so the roster never reaches the wire and `hbh_fec_ssrcs` stays zeroed. Kept as an
+    /// input because the captured app does compute it, and because
+    /// `group_allocate_omits_subscriptions_whatever_the_pids` uses it to prove the bytes do not move.
     pub participant_pids: &'a [u32],
 }
 
@@ -783,8 +787,13 @@ mod tests {
         );
     }
 
+    /// velowa deliberately does not attach subscriptions, a participant count or multi-PID HBH-FEC
+    /// descriptors to a group Allocate: WhatsApp Web itself never does (captured with up to three other
+    /// participants) and the relay answers 452 when they are present. See
+    /// `build_wasm_group_stun_allocate_request`. The shape is therefore the same whatever PIDs the caller
+    /// passes - this test pins that, since a subscription-carrying Allocate would be the naive expectation.
     #[test]
-    fn group_allocate_matches_captured_subscription_and_hbh_fec_shape() {
+    fn group_allocate_omits_subscriptions_whatever_the_pids() {
         let stream_ssrcs = [
             0x3ea2_6c0c,
             0x0bf9_9b28,
@@ -798,78 +807,45 @@ mod tests {
         ];
         let tx = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
         let endpoint = [0x2c, 0x84, 0xbc, 0xe2, 0xb5, 0xc7];
-        let packet = build_wasm_group_stun_allocate_request(&WasmGroupStunAllocateRequest {
-            transaction_id: &tx,
-            relay_token: &[1, 2, 3],
-            endpoint_xor: &endpoint,
-            integrity_key: b"0123456789abcdef",
-            stream_ssrcs: &stream_ssrcs,
-            app_data_ssrc: 0xb31d_ed3e,
-            hbh_fec_ssrcs: &[0xc1a1_7938, 0x1bb2_0c84],
-            participant_pids: &[2, 1, 2],
-        });
-        let attrs = parse_stun_attributes(&packet);
-        assert_eq!(
-            attrs.iter().map(|attr| attr.attr_type).collect::<Vec<_>>(),
-            [
-                ATTR_RELAY_TOKEN,
-                ATTR_SENDER_SUBSCRIPTIONS_V2,
-                STUN_ATTR_RECEIVER_SUBSCRIPTIONS,
-                STUN_ATTR_STREAM_DESCRIPTORS,
-                STUN_ATTR_PARTICIPANT_COUNT,
-                STUN_ATTR_WASM_RELAY_ENDPOINT,
-                ATTR_MESSAGE_INTEGRITY,
-            ]
-        );
-        assert_eq!(
-            hex::encode(attrs[1].value),
-            "0a1f0a1d0a0fa6e2a3a701cfa6d8d80b809ec5c5091204080110011204080210010a130a110a0fe38281870e968ab6a70793cca2f50d0a1a0a180a0e8cd889f503a8b6e65fd68ab9a10f12020801120208020a110a0f0a05bedaf7980b1202080112020802"
-        );
-        assert_eq!(hex::encode(attrs[2].value), "1202080112020802");
-        assert_eq!(
-            hex::encode(attrs[3].value),
-            "0a06188cd889f5030a07100118a8b6e65f0a08100218d68ab9a10f0a08080118a6e2a3a7010a0a0801100118cfa6d8d80b0a0a0801100218809ec5c5090a08080218e38281870e0a0a0802100118968ab6a7070a0a080210021893cca2f50d0a0a0803100318b8f2858d0c0a0a08041003188499c8dd01"
-        );
-        assert_eq!(attrs[4].value, [2]);
+        let build = |participant_pids: &[u32]| {
+            build_wasm_group_stun_allocate_request(&WasmGroupStunAllocateRequest {
+                transaction_id: &tx,
+                relay_token: &[1, 2, 3],
+                endpoint_xor: &endpoint,
+                integrity_key: b"0123456789abcdef",
+                stream_ssrcs: &stream_ssrcs,
+                app_data_ssrc: 0xb31d_ed3e,
+                hbh_fec_ssrcs: &[0xc1a1_7938, 0x1bb2_0c84],
+                participant_pids,
+            })
+        };
 
-        let one_pid = build_wasm_group_stun_allocate_request(&WasmGroupStunAllocateRequest {
-            transaction_id: &tx,
-            relay_token: &[1, 2, 3],
-            endpoint_xor: &endpoint,
-            integrity_key: b"0123456789abcdef",
-            stream_ssrcs: &stream_ssrcs,
-            app_data_ssrc: 0xb31d_ed3e,
-            hbh_fec_ssrcs: &[0xc1a1_7938, 0x1bb2_0c84],
-            participant_pids: &[1],
-        });
-        let one_attrs = parse_stun_attributes(&one_pid);
-        assert_eq!(
-            one_attrs[3].value,
-            create_wasm_stream_descriptors_from_ssrcs(&stream_ssrcs, &[0, 0])
-        );
-
-        let no_pids = build_wasm_group_stun_allocate_request(&WasmGroupStunAllocateRequest {
-            transaction_id: &tx,
-            relay_token: &[1, 2, 3],
-            endpoint_xor: &endpoint,
-            integrity_key: b"0123456789abcdef",
-            stream_ssrcs: &stream_ssrcs,
-            app_data_ssrc: 0xb31d_ed3e,
-            hbh_fec_ssrcs: &[0xc1a1_7938, 0x1bb2_0c84],
-            participant_pids: &[],
-        });
-        assert_eq!(
-            parse_stun_attributes(&no_pids)
-                .iter()
-                .map(|attr| attr.attr_type)
-                .collect::<Vec<_>>(),
-            [
-                ATTR_RELAY_TOKEN,
-                STUN_ATTR_STREAM_DESCRIPTORS,
-                STUN_ATTR_WASM_RELAY_ENDPOINT,
-                ATTR_MESSAGE_INTEGRITY,
-            ]
-        );
+        // The one shape the relay accepts: relay token, stream descriptors, endpoint, integrity. No
+        // ATTR_SENDER_SUBSCRIPTIONS_V2 / STUN_ATTR_RECEIVER_SUBSCRIPTIONS / STUN_ATTR_PARTICIPANT_COUNT.
+        let expected = [
+            ATTR_RELAY_TOKEN,
+            STUN_ATTR_STREAM_DESCRIPTORS,
+            STUN_ATTR_WASM_RELAY_ENDPOINT,
+            ATTR_MESSAGE_INTEGRITY,
+        ];
+        // Several PIDs, one PID, none: byte-identical packets, so no roster change can leak into Allocate.
+        let multi = build(&[2, 1, 2]);
+        for pids in [&[2u32, 1, 2][..], &[1][..], &[][..]] {
+            let packet = build(pids);
+            let attrs = parse_stun_attributes(&packet);
+            assert_eq!(
+                attrs.iter().map(|attr| attr.attr_type).collect::<Vec<_>>(),
+                expected,
+                "pids {pids:?} changed the Allocate attribute shape"
+            );
+            // FEC SSRCs stay zeroed: the multi-PID HBH-FEC descriptor form is never emitted.
+            assert_eq!(
+                attrs[1].value,
+                create_wasm_stream_descriptors_from_ssrcs(&stream_ssrcs, &[0, 0]),
+                "pids {pids:?} changed the stream descriptors"
+            );
+            assert_eq!(packet, multi, "pids {pids:?} changed the Allocate bytes");
+        }
     }
 
     #[test]

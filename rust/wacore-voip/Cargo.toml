@@ -47,5 +47,17 @@ thiserror = { workspace = true }
 zerocopy = { version = "0.8.55", default-features = false, features = ["derive"] }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
+# Test-only. The vendored voip test modules need these; without them `cargo test -p wacore-voip`
+# does not even compile, so the whole vendored call-stack suite stayed dark.
+[dev-dependencies]
+ciborium = { workspace = true }
+ruzstd = { workspace = true }
+flate2 = { workspace = true }
+futures = { workspace = true, features = ["executor"] }
+
+# `tokio` is only needed by runtime.rs's Runtime-impl tests, which are already gated on a non-wasm target.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+
 [build-dependencies]
 buffa-build = { workspace = true }
