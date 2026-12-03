@@ -3201,10 +3201,10 @@ function ffmpeg(args, limit) {
 }
 var input = (path) => ["-i", resolve(path)];
 async function decodeAudioFile(path, o = {}) {
-  const seconds2 = Math.max(1, Math.min(o.maxSeconds ?? 600, 3600));
+  const seconds3 = Math.max(1, Math.min(o.maxSeconds ?? 600, 3600));
   const raw = await ffmpeg(
-    [...input(path), "-vn", "-t", String(seconds2), "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
-    16e3 * 2 * seconds2 + 4096
+    [...input(path), "-vn", "-t", String(seconds3), "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+    16e3 * 2 * seconds3 + 4096
   );
   if (!raw.length) throw new Error(`${path} has no audio`);
   const even = raw.length - raw.length % 2;
@@ -3212,7 +3212,7 @@ async function decodeAudioFile(path, o = {}) {
   return new Int16Array(copy.buffer, copy.byteOffset, even >> 1);
 }
 async function decodeVideoFile(path, o = {}) {
-  const seconds2 = Math.max(1, Math.min(o.maxSeconds ?? 600, 3600));
+  const seconds3 = Math.max(1, Math.min(o.maxSeconds ?? 600, 3600));
   const fps = Math.max(5, Math.min(Math.round(o.fps ?? 15), 30));
   const width = Math.max(64, Math.min(Math.round(o.width ?? 480), 1280));
   const raw = await ffmpeg(
@@ -3220,7 +3220,7 @@ async function decodeVideoFile(path, o = {}) {
       ...input(path),
       "-an",
       "-t",
-      String(seconds2),
+      String(seconds3),
       "-vf",
       `fps=${fps},scale=${width}:-2`,
       "-pix_fmt",
@@ -3906,6 +3906,1346 @@ function decryptPollVote(vote, ctx) {
   return (decoded.selectedOptions ?? []).map((b) => Buffer.from(b).toString("hex"));
 }
 
+// src/client/features/call/call-events.ts
+function waitingUsers(info) {
+  const room = (Array.isArray(info.content) ? info.content : []).find(
+    (k) => k.tag === "waiting_room"
+  );
+  return (Array.isArray(room?.content) ? room.content : []).filter(
+    (u) => u.tag === "user" && /^\d+(:\d+)?@(lid|s\.whatsapp\.net)$/.test(u.attrs["jid"] ?? "")
+  ).map((u) => ({
+    jid: u.attrs["jid"],
+    ...u.attrs["push_name"] && { name: u.attrs["push_name"].slice(0, 128) },
+    guest: u.attrs["account_kind"] === "guest",
+    state: u.attrs["state"] ?? ""
+  }));
+}
+function rosterUsers(info) {
+  const gi = (Array.isArray(info.content) ? info.content : []).find((k) => k.tag === "group_info");
+  return (Array.isArray(gi?.content) ? gi.content : []).filter(
+    (u) => u.tag === "user" && /^\d+(:\d+)?@(lid|s\.whatsapp\.net)$/.test(u.attrs["jid"] ?? "")
+  ).map((u) => ({
+    jid: u.attrs["jid"],
+    ...u.attrs["push_name"] && { name: u.attrs["push_name"].slice(0, 128) },
+    guest: u.attrs["account_kind"] === "guest",
+    state: u.attrs["state"] ?? ""
+  }));
+}
+function parseCall(node) {
+  const info = Array.isArray(node.content) ? node.content[0] : void 0;
+  if (!info) return void 0;
+  const callId = info.attrs["call-id"];
+  if (!callId) return void 0;
+  const hasVideo = Array.isArray(info.content) && info.content.some((c) => c.tag === "video");
+  return {
+    status: info.tag,
+    callId,
+    from: node.attrs["from"] ?? "",
+    ...info.attrs["call-creator"] && { creator: info.attrs["call-creator"] },
+    ...info.tag === "offer" && { isVideo: hasVideo },
+    ...(info.attrs["type"] === "group" || info.attrs["group-jid"] || Array.isArray(info.content) && info.content.some((c) => c.tag === "group_info")) && {
+      isGroup: true
+    },
+    ...info.attrs["group-jid"] && { group: info.attrs["group-jid"] },
+    ...info.attrs["lightweight"] === "1" && { lightweight: true },
+    ...info.tag === "offer" && (() => {
+      const reason = (Array.isArray(info.content) ? info.content : []).find(
+        (k) => k.tag === "silence"
+      )?.attrs["reason"];
+      return reason && /^[a-z0-9_]{1,64}$/.test(reason) ? { silence: reason } : {};
+    })(),
+    ...info.attrs["caller_pn"] && /^\d{5,20}@s\.whatsapp\.net$/.test(info.attrs["caller_pn"]) && {
+      callerPn: info.attrs["caller_pn"]
+    },
+    ...info.tag === "video" && /^\d{1,2}$/.test(info.attrs["state"] ?? "") && { videoState: Number(info.attrs["state"]) },
+    ...info.tag === "user_action" && info.attrs["action"] === "raise_hand" && {
+      handRaised: (Array.isArray(info.content) ? info.content : []).find((k) => k.tag === "raise_hand")?.attrs["raise-hand-state"] === "1"
+    },
+    ...info.tag === "mute_v2" && /^[01]$/.test(info.attrs["mute-state"] ?? "") && { muteState: info.attrs["mute-state"] === "1" },
+    ...info.tag === "screen_share" && /^[12]$/.test(info.attrs["screenshare_state"] ?? "") && {
+      screenShare: {
+        state: info.attrs["screenshare_state"] === "1" ? "started" : "stopped",
+        .../^\d{1,3}$/.test(info.attrs["version"] ?? "") && {
+          version: Number(info.attrs["version"])
+        },
+        .../^\d{1,10}$/.test(info.attrs["screen_share_id"] ?? "") && {
+          id: Number(info.attrs["screen_share_id"])
+        }
+      }
+    },
+    ...info.tag === "waiting_room_update" && { waitingRoom: waitingUsers(info) },
+    ...info.tag === "group_update" && { roster: rosterUsers(info) },
+    ...node.attrs["t"] && /^\d{1,12}$/.test(node.attrs["t"]) && { timestamp: Number(node.attrs["t"]) }
+  };
+}
+function rejectCall(callId, callCreator, id) {
+  return {
+    tag: "call",
+    attrs: { id, to: callCreator },
+    content: [
+      { tag: "reject", attrs: { "call-id": callId, "call-creator": callCreator, count: "0" } }
+    ]
+  };
+}
+function callAck(node) {
+  const first = Array.isArray(node.content) ? node.content[0] : void 0;
+  return {
+    tag: "ack",
+    attrs: {
+      id: node.attrs["id"] ?? "",
+      to: node.attrs["from"] ?? "",
+      class: "call",
+      ...first && { type: first.tag }
+    }
+  };
+}
+
+// src/client/features/message/comment.ts
+import { createCipheriv, createDecipheriv as createDecipheriv2, hkdfSync as hkdfSync2, randomBytes as randomBytes2 } from "crypto";
+var keyFor = (c) => Buffer.from(
+  hkdfSync2(
+    "sha256",
+    c.secret,
+    Buffer.alloc(32),
+    Buffer.concat([
+      Buffer.from(c.parentMsgId),
+      Buffer.from(c.parentSenderJid),
+      Buffer.from(c.modifierJid),
+      Buffer.from(c.useCase)
+    ]),
+    32
+  )
+);
+function encryptAddon(body, c) {
+  const iv = randomBytes2(12);
+  const cipher = createCipheriv("aes-256-gcm", keyFor(c), iv);
+  const plain = encodeProto("Message", body);
+  const out = Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
+  return { encPayload: new Uint8Array(out), encIv: new Uint8Array(iv) };
+}
+function decryptAddon(enc2, c) {
+  if (enc2.encPayload.length < 17) throw new Error("add-on too short");
+  const body = Buffer.from(enc2.encPayload);
+  const d = createDecipheriv2("aes-256-gcm", keyFor(c), enc2.encIv);
+  d.setAuthTag(body.subarray(body.length - 16));
+  const plain = Buffer.concat([d.update(body.subarray(0, body.length - 16)), d.final()]);
+  const T = protoType("Message");
+  return T.toObject(T.decode(plain), { bytes: Buffer, longs: Number });
+}
+function commentMessage(parent, text5, ctx) {
+  const enc2 = encryptAddon(
+    { extendedTextMessage: { text: text5 } },
+    { ...ctx, parentMsgId: parent.id, useCase: "Enc Comment" }
+  );
+  return {
+    encCommentMessage: {
+      targetMessageKey: {
+        remoteJid: parent.remoteJid,
+        fromMe: !!parent.fromMe,
+        id: parent.id,
+        participant: parent.participant ?? ctx.parentSenderJid
+      },
+      ...enc2
+    },
+    messageContextInfo: { messageSecret: randomBytes2(32) }
+  };
+}
+var SECRET_ENC_USE_CASE = {
+  EVENT_EDIT: "Event Edit",
+  MESSAGE_EDIT: "Message Edit",
+  POLL_EDIT: "Poll Edit",
+  POLL_ADD_OPTION: "Poll Add Option"
+};
+function secretEncryptedMessage(kind, parent, inner, ctx) {
+  const enc2 = encryptAddon(inner, {
+    ...ctx,
+    parentMsgId: parent.id,
+    useCase: SECRET_ENC_USE_CASE[kind]
+  });
+  return {
+    secretEncryptedMessage: {
+      targetMessageKey: {
+        remoteJid: parent.remoteJid,
+        fromMe: !!parent.fromMe,
+        id: parent.id,
+        participant: parent.participant ?? ctx.parentSenderJid
+      },
+      secretEncType: kind,
+      ...enc2
+    }
+  };
+}
+var decryptSecretEncrypted = (enc2, kind, ctx) => decryptAddon(enc2, { ...ctx, useCase: SECRET_ENC_USE_CASE[kind] });
+
+// src/client/features/message/event-message.ts
+import { createCipheriv as createCipheriv2, createDecipheriv as createDecipheriv3, hkdfSync as hkdfSync3, randomBytes as randomBytes3 } from "crypto";
+var seconds = (t) => t === void 0 ? void 0 : Math.floor(t instanceof Date ? t.getTime() / 1e3 : t);
+function eventMessage(o) {
+  if (!o.name.trim()) throw new Error("an event needs a name");
+  return {
+    eventMessage: {
+      name: o.name,
+      ...o.description !== void 0 && { description: o.description },
+      ...o.startTime !== void 0 && { startTime: seconds(o.startTime) },
+      ...o.endTime !== void 0 && { endTime: seconds(o.endTime) },
+      ...o.joinLink && { joinLink: o.joinLink },
+      ...o.location && { location: o.location },
+      isCanceled: o.isCanceled ?? false,
+      ...o.extraGuestsAllowed !== void 0 && { extraGuestsAllowed: o.extraGuestsAllowed },
+      isScheduleCall: o.isScheduledCall ?? false
+    },
+    messageContextInfo: { messageSecret: randomBytes3(32) }
+  };
+}
+var keyFor2 = (c) => Buffer.from(
+  hkdfSync3(
+    "sha256",
+    c.secret,
+    Buffer.alloc(32),
+    Buffer.concat([
+      Buffer.from(c.eventMsgId),
+      Buffer.from(c.eventCreatorJid),
+      Buffer.from(c.responderJid),
+      Buffer.from("Event Response")
+    ]),
+    32
+  )
+);
+var aadFor = (c) => Buffer.from(`${c.eventMsgId}\0${c.responderJid}`);
+function encryptEventResponse(response, c, now = Date.now()) {
+  const T = protoType("Message.EventResponseMessage");
+  const plain = T.encode(
+    T.fromObject({
+      response: response.response,
+      timestampMs: now,
+      ...response.extraGuestCount !== void 0 && { extraGuestCount: response.extraGuestCount }
+    })
+  ).finish();
+  const iv = randomBytes3(12);
+  const cipher = createCipheriv2("aes-256-gcm", keyFor2(c), iv);
+  cipher.setAAD(aadFor(c));
+  const body = Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
+  return { encPayload: new Uint8Array(body), encIv: new Uint8Array(iv) };
+}
+function decryptEventResponse(enc2, c) {
+  if (enc2.encPayload.length < 17) throw new Error("event response too short");
+  const d = createDecipheriv3("aes-256-gcm", keyFor2(c), enc2.encIv);
+  d.setAAD(aadFor(c));
+  const body = Buffer.from(enc2.encPayload);
+  d.setAuthTag(body.subarray(body.length - 16));
+  const plain = Buffer.concat([d.update(body.subarray(0, body.length - 16)), d.final()]);
+  const T = protoType("Message.EventResponseMessage");
+  const o = T.toObject(T.decode(plain), { enums: String, longs: Number });
+  return { ...o, response: o.response ?? "UNKNOWN" };
+}
+function eventResponse(key, response, c) {
+  const enc2 = encryptEventResponse(response, c);
+  return {
+    encEventResponseMessage: {
+      eventCreationMessageKey: {
+        remoteJid: key.remoteJid,
+        fromMe: !!key.fromMe,
+        id: key.id,
+        ...key.participant && { participant: key.participant }
+      },
+      ...enc2
+    }
+  };
+}
+
+// src/client/meta-ai.ts
+import { createDecipheriv as createDecipheriv4, hkdfSync as hkdfSync4 } from "crypto";
+import { gunzipSync } from "zlib";
+var BOT_MESSAGE_INFO = "Bot Message";
+var MAX_SECRETS_PER_CHAT = 20;
+var MAX_SECRETS_TOTAL = 5e3;
+var MessageSecrets = class {
+  // `null` is a tombstone: the id was seen and its secret has been evicted to bound memory, but the
+  // *key* stays forever so `has()` keeps returning true for it - a later message reusing that id (an
+  // attacker's replay, or a collision) can never look "unseen" and get a fresh secret/author bound to
+  // it. Only the heavy payload (the 32-byte buffer) is freed, never the cheap anti-rebind marker.
+  #byId = /* @__PURE__ */ new Map();
+  /** Ids with a live (non-evicted) secret, oldest first - the eviction queue. */
+  #liveOrder = [];
+  #byChat = /* @__PURE__ */ new Map();
+  /** Who actually sent the message this id's secret belongs to (ourselves, for `rememberOwn`), and in
+   * which chat - set alongside the secret so a later secret-encrypted edit can be bound to its real
+   * author instead of trusting whoever the *editing* envelope claims to be. Never evicted: it's two
+   * small strings, not the 32-byte secret, and losing it would defeat the anti-rebind guarantee above
+   * just as surely as deleting the id from `#byId` would. */
+  #originById = /* @__PURE__ */ new Map();
+  /** The secret stored for exactly this message id (no chat-wide fallback), or `undefined` if never
+   * seen or if its secret has since been evicted. */
+  byId(id) {
+    return this.#byId.get(id) ?? void 0;
+  }
+  /** Who sent this id's message, and in which chat - as recorded when its secret was first seen. */
+  originOf(id) {
+    return this.#originById.get(id);
+  }
+  /** Is this id already known (first write wins: a later message with the same id cannot rebind it,
+   * even once its secret has been evicted)? */
+  has(id) {
+    return this.#byId.has(id);
+  }
+  /** First write wins, enforced here rather than left to every caller: an id already known (live or
+   * evicted) is a no-op, so a later message reusing it - whether that's a replay, an id collision, or
+   * eviction having freed the slot - can never rebind its secret or its recorded author. */
+  set(id, secret, chat, author) {
+    if (this.#byId.has(id)) return;
+    const buf = Buffer.from(secret);
+    this.#byId.set(id, buf);
+    this.#liveOrder.push(id);
+    if (author && chat) this.#originById.set(id, { author, chat });
+    while (this.#liveOrder.length > MAX_SECRETS_TOTAL) {
+      const oldest = this.#liveOrder.shift();
+      if (oldest === void 0 || this.#byId.get(oldest) == null) continue;
+      this.#byId.set(oldest, null);
+      for (const [chatKey, list2] of this.#byChat) {
+        const idx = list2.findIndex((e) => e.id === oldest);
+        if (idx === -1) continue;
+        list2.splice(idx, 1);
+        if (!list2.length) this.#byChat.delete(chatKey);
+        break;
+      }
+    }
+    if (!chat) return;
+    const list = (this.#byChat.get(chat) ?? []).filter((e) => e.id !== id && !e.secret.equals(buf));
+    list.unshift({ id, secret: buf });
+    list.length = Math.min(list.length, MAX_SECRETS_PER_CHAT);
+    this.#byChat.set(chat, list);
+  }
+  /** Secrets to try, most specific first (named ids, then the chat's recent ones), de-duplicated. */
+  candidates(ids, chat) {
+    const out = [];
+    const add = (b) => b && !out.some((o) => o.equals(b)) && out.push(b);
+    for (const id of ids) if (id) add(this.#byId.get(id) ?? void 0);
+    for (const e of this.#byChat.get(chat) ?? []) {
+      if (out.length >= 6) break;
+      add(e.secret);
+    }
+    return out;
+  }
+};
+var normalizeLid = (jid) => jid && jid.endsWith("@lid") && jid.includes(":") ? `${jid.split(":")[0]}@lid` : jid;
+var hkdf = (ikm, info) => Buffer.from(hkdfSync4("sha256", ikm, Buffer.alloc(0), info, 32));
+function decryptMsmsg(messageSecret, ctx, encIv, encPayload) {
+  const msgIds = [
+    ...new Set(
+      [ctx.botEditTargetId, ctx.stanzaId, ctx.metaTargetId].filter((x) => !!x)
+    )
+  ];
+  const targets = [
+    ...new Set(
+      [normalizeLid(ctx.targetSenderJid ?? ctx.meLid ?? ctx.meId), normalizeLid(ctx.meLid)].filter(
+        (x) => !!x
+      )
+    )
+  ];
+  if (!msgIds.length) throw new Error("msmsg: no target message id");
+  if (!targets.length) throw new Error("msmsg: no target JID");
+  if (encPayload.length < 16) throw new Error("msmsg: payload too short");
+  const bot = Buffer.from(ctx.botJid);
+  const k1 = hkdf(messageSecret, Buffer.from(BOT_MESSAGE_INFO));
+  const tag = Buffer.from(encPayload.subarray(encPayload.length - 16));
+  const body = Buffer.from(encPayload.subarray(0, encPayload.length - 16));
+  let last;
+  for (const id of msgIds) {
+    const idBuf = Buffer.from(id);
+    for (const target of targets) {
+      try {
+        const key = hkdf(k1, Buffer.concat([idBuf, Buffer.from(target), bot]));
+        const d = createDecipheriv4("aes-256-gcm", key, encIv);
+        d.setAAD(Buffer.concat([idBuf, Buffer.from([0]), bot]));
+        d.setAuthTag(tag);
+        return Buffer.concat([d.update(body), d.final()]);
+      } catch (e) {
+        last = e;
+      }
+    }
+  }
+  throw new Error("msmsg decryption failed: all key derivation candidates exhausted", {
+    cause: last
+  });
+}
+function extractMetaAiText(message) {
+  if (!message) return void 0;
+  const m = message;
+  const body = m["protocolMessage"]?.editedMessage ?? m;
+  const direct = body.extendedTextMessage?.text ?? body.conversation;
+  if (typeof direct === "string") return direct;
+  const rr = body.richResponseMessage;
+  if (!rr) return void 0;
+  const parts = (rr.submessages ?? []).map((s) => s.messageText).filter((t) => typeof t === "string" && t);
+  if (parts.length) return parts.join("\n");
+  const data = rr.unifiedResponse?.data;
+  const gzipData = rr.unifiedResponse?.gzipData;
+  for (const raw of [data, gzipData]) {
+    if (typeof raw !== "string") continue;
+    try {
+      const bytes2 = Buffer.from(raw, "base64");
+      const plain = raw === gzipData ? gunzipSync(bytes2) : bytes2;
+      const j = JSON.parse(plain.toString("utf8"));
+      const texts = (j.sections ?? []).map((s) => s.view_model?.primitive?.text).filter((t) => !!t);
+      if (texts.length) return texts.join("\n");
+    } catch {
+    }
+  }
+  return void 0;
+}
+
+// src/client/receiver.ts
+var S_WHATSAPP_NET = "s.whatsapp.net";
+var MIN_PREKEY_COUNT = 5;
+var UPLOAD_PREKEY_COUNT = 30;
+var MAX_RETRIES = 5;
+var REQUEST_TIMEOUT_MS = 2e4;
+var PDO_PLACEHOLDER_MESSAGE_RESEND = 4;
+var PDO_FULL_HISTORY_SYNC_ON_DEMAND = 6;
+var MAX_LID_MIGRATION_PAYLOAD_BYTES = 8 * 1024 * 1024;
+var MAX_LID_MIGRATION_MAPPINGS = 1e5;
+var FULL_HISTORY_RESPONSE_CODES = [
+  "REQUEST_SUCCESS",
+  "REQUEST_TIME_EXPIRED",
+  "DECLINED_SHARING_HISTORY",
+  "GENERIC_ERROR",
+  "ERROR_REQUEST_ON_NON_SMB_PRIMARY",
+  "ERROR_HOSTED_DEVICE_NOT_CONNECTED",
+  "ERROR_HOSTED_DEVICE_LOGIN_TIME_NOT_SET",
+  "ERROR_MULTI_PROVIDER_NOT_CONFIGURED"
+];
+var SECRET_ENC_TYPE_BY_NUMBER = {
+  1: "EVENT_EDIT",
+  2: "MESSAGE_EDIT",
+  4: "POLL_EDIT",
+  5: "POLL_ADD_OPTION"
+};
+function withAddressingFallback(lids, a, b, attempt) {
+  const altA = lids.swap(a);
+  const altB = lids.swap(b);
+  const tried = /* @__PURE__ */ new Set([`${a}\0${b}`]);
+  const combos = [[a, b]];
+  for (const [ca, cb] of [
+    [altA, b],
+    [a, altB],
+    [altA, altB]
+  ]) {
+    if (ca === void 0 || cb === void 0) continue;
+    const key = `${ca}\0${cb}`;
+    if (tried.has(key)) continue;
+    tried.add(key);
+    combos.push([ca, cb]);
+  }
+  let lastError;
+  for (const [ca, cb] of combos) {
+    try {
+      return attempt(ca, cb);
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw lastError;
+}
+var children = (n, tag) => Array.isArray(n.content) ? n.content.filter((c) => tag === void 0 || c.tag === tag) : [];
+function noteLidFromAttrs(attrs, lids) {
+  const acting = attrs["participant"] ?? attrs["from"];
+  if (!acting) return;
+  const isLid = attrs["addressing_mode"] === "lid" || acting.endsWith("@lid");
+  const alt = isLid ? attrs["participant_pn"] ?? attrs["sender_pn"] ?? attrs["peer_recipient_pn"] : attrs["participant_lid"] ?? attrs["sender_lid"] ?? attrs["peer_recipient_lid"];
+  if (alt) lids.set(acting, alt);
+}
+var be = (n, len) => {
+  const b = Buffer.alloc(len);
+  b.writeUIntBE(n, 0, len);
+  return b;
+};
+function unpadRandomMax16(data) {
+  if (data.length === 0) throw new Error("unpad given empty bytes");
+  const pad = data[data.length - 1];
+  if (pad < 1 || pad > 16 || pad > data.length) throw new Error(`invalid padding length ${pad}`);
+  return data.subarray(0, data.length - pad);
+}
+var NACK_MISSING_MESSAGE_SECRET = 495;
+var META_AI_SIDE_CHAT_USER = "2942131436135992";
+function isMetaAiSideChat(jid) {
+  const d = jidDecode(jid);
+  return d?.server === "bot" && d.user === META_AI_SIDE_CHAT_USER;
+}
+function buildAck(node, meId, error) {
+  const from = node.attrs["from"] ?? "";
+  const participant = node.attrs["participant"];
+  const isEncryptNotification = node.tag === "notification" && node.attrs["type"] === "encrypt";
+  const omitParticipant = node.tag === "receipt" && participant === from;
+  const attrs = { id: node.attrs["id"] ?? "", to: from, class: node.tag };
+  if (participant && !omitParticipant) attrs["participant"] = participant;
+  if (node.attrs["recipient"]) attrs["recipient"] = node.attrs["recipient"];
+  if (node.attrs["type"] && !isEncryptNotification) attrs["type"] = node.attrs["type"];
+  if (node.tag === "message" && meId) attrs["from"] = meId;
+  if (error !== void 0) attrs["error"] = String(error);
+  return { tag: "ack", attrs };
+}
+var IqError = class extends Error {
+  constructor(node) {
+    const err = Array.isArray(node.content) ? node.content.find((c) => c.tag === "error") : void 0;
+    super(`iq error: ${JSON.stringify(node.content)}`);
+    this.node = node;
+    this.name = "IqError";
+    this.code = err?.attrs["code"];
+  }
+  node;
+  /** The `<error>` child's `code` attribute, e.g. `'404'` (item-not-found), `'401'`/`'403'` (forbidden). */
+  code;
+};
+var ConnectionClosedError = class extends Error {
+  constructor(message = "connection closed before the server answered") {
+    super(message);
+    this.name = "ConnectionClosedError";
+  }
+};
+var Receiver = class {
+  constructor(d) {
+    this.d = d;
+  }
+  d;
+  #pending = /* @__PURE__ */ new Map();
+  #acks = /* @__PURE__ */ new Map();
+  /** Acks of our own `<call>` stanzas (class=call), by stanza id. */
+  #callAcks = /* @__PURE__ */ new Map();
+  #retryCounts = /* @__PURE__ */ new Map();
+  #secrets = new MessageSecrets();
+  /** poll id -> options and who created it (from our own state or the creation message's author). */
+  #polls = /* @__PURE__ */ new Map();
+  /** ids of messages we sent: nothing a peer sends may overwrite their secret or poll data. */
+  #ownIds = /* @__PURE__ */ new Set();
+  #queue = Promise.resolve();
+  #idCounter = 0;
+  /** Route an incoming stanza. Returns true when it was handled here. */
+  handle(node) {
+    if (node.tag === "iq" && (node.attrs["type"] === "result" || node.attrs["type"] === "error")) {
+      const p = this.#pending.get(node.attrs["id"] ?? "");
+      if (p) {
+        this.#pending.delete(node.attrs["id"]);
+        if (node.attrs["type"] === "error") p.reject(new IqError(node));
+        else p.resolve(node);
+        return true;
+      }
+      return false;
+    }
+    if (node.tag === "ack" && node.attrs["class"] === "call") {
+      const p = this.#callAcks.get(node.attrs["id"] ?? "");
+      if (p) {
+        this.#callAcks.delete(node.attrs["id"]);
+        const failed = node.attrs["error"] && node.attrs["error"] !== "207";
+        if (failed) p.reject(new Error(`call rejected by server (error ${node.attrs["error"]})`));
+        else p.resolve(node);
+        return true;
+      }
+      return false;
+    }
+    if (node.tag === "ack" && (node.attrs["class"] === "message" || node.attrs["class"] === "status")) {
+      const p = this.#acks.get(node.attrs["id"] ?? "");
+      if (p) {
+        this.#acks.delete(node.attrs["id"]);
+        if (node.attrs["error"])
+          p.reject(new Error(`message rejected by server (error ${node.attrs["error"]})`));
+        else p.resolve(node);
+        return true;
+      }
+      return false;
+    }
+    if (node.tag === "status") {
+      const type = node.attrs["edit"] ? "revoke" : node.attrs["type"] ?? "text";
+      this.#sendSafe({
+        tag: "ack",
+        attrs: { id: node.attrs["id"] ?? "", to: node.attrs["from"] ?? "", class: "status", type }
+      });
+      this.d.onChannelStatus?.(node);
+      return true;
+    }
+    if (node.tag === "call") {
+      this.#sendSafe(callAck(node));
+      this.d.onCall?.(node);
+      return true;
+    }
+    if (node.tag === "message" || node.tag === "receipt" || node.tag === "notification") {
+      this.#queue = this.#queue.then(() => this.#process(node)).catch((e) => this.d.logger.event("receiver.error", e));
+      return true;
+    }
+    return false;
+  }
+  /** Remember what we sent: its secret (replies, votes) and, for polls, the option texts. */
+  rememberOwn(id, chat, message) {
+    this.#ownIds.add(id);
+    if (this.#ownIds.size > 2e3) this.#ownIds.delete(this.#ownIds.values().next().value);
+    const secret = message["messageContextInfo"]?.messageSecret;
+    if (secret) this.#secrets.set(id, secret, chat, this.d.creds.me?.id ?? "");
+    this.#notePoll(id, message, this.d.creds.me?.id ?? "", true);
+  }
+  /** Polls are identified by who created them *and* the id: two different peers may use the same id. */
+  #pollKey(creator, id) {
+    try {
+      return `${jidDecode(creator).user}|${id}`;
+    } catch {
+      return `${creator}|${id}`;
+    }
+  }
+  #notePoll(id, message, creator, own = false) {
+    if (!own && this.#ownIds.has(id)) return;
+    const pollKey = this.#pollKey(creator, id);
+    if (this.#polls.has(pollKey)) return;
+    const poll2 = message["pollCreationMessage"] ?? message["pollCreationMessageV2"] ?? message["pollCreationMessageV3"];
+    if (poll2?.options) {
+      this.#polls.set(pollKey, {
+        options: poll2.options.map((o) => o.optionName),
+        creator
+      });
+      if (this.#polls.size > 500) this.#polls.delete(this.#polls.keys().next().value);
+    }
+  }
+  /** Send a stanza as-is (fire and forget). */
+  sendNode(node) {
+    this.d.send(node);
+  }
+  /** Wait for everything queued so far (used by tests). */
+  idle() {
+    return this.#queue;
+  }
+  /**
+   * Reject every request still waiting for an answer (iqs, message acks, call acks) and forget it. Called when the
+   * socket closes: stanza ids belong to one connection, so nothing in flight can be answered any more, and
+   * waiting out the timeout would only delay the caller (or let it carry on against a reconnected socket).
+   */
+  failPending(reason = new ConnectionClosedError()) {
+    for (const map of [this.#pending, this.#acks, this.#callAcks]) {
+      const waiting = [...map.values()];
+      map.clear();
+      for (const w of waiting) w.reject(reason);
+    }
+  }
+  nextId() {
+    return `velowa-${Date.now().toString(36)}-${this.#idCounter++}`;
+  }
+  /** Send an iq and await its result/error. */
+  request(node) {
+    const id = node.attrs["id"] ?? this.nextId();
+    const withId = { ...node, attrs: { ...node.attrs, id } };
+    return new Promise((resolve2, reject) => {
+      const timer = setTimeout(() => {
+        this.#pending.delete(id);
+        reject(new Error(`request ${id} timed out`));
+      }, REQUEST_TIMEOUT_MS);
+      this.#pending.set(id, {
+        resolve: (n) => (clearTimeout(timer), resolve2(n)),
+        reject: (e) => (clearTimeout(timer), reject(e))
+      });
+      try {
+        this.d.send(withId);
+      } catch (e) {
+        clearTimeout(timer);
+        this.#pending.delete(id);
+        reject(e);
+      }
+    });
+  }
+  /** Send a message stanza and resolve with the server's `<ack class="message">`. */
+  /** Send a `<call>` stanza and wait for the server's `<ack class=call>` to it (the offer's carries the relay). */
+  sendCallAndWait(node, timeoutMs = 2e4) {
+    const id = node.attrs["id"] ?? "";
+    return new Promise((resolve2, reject) => {
+      const timer = setTimeout(() => {
+        this.#callAcks.delete(id);
+        reject(new Error(`no server ack for call stanza ${id}`));
+      }, timeoutMs);
+      this.#callAcks.set(id, {
+        resolve: (n) => (clearTimeout(timer), resolve2(n)),
+        reject: (e) => (clearTimeout(timer), reject(e))
+      });
+      try {
+        this.d.send(node);
+      } catch (e) {
+        clearTimeout(timer);
+        this.#callAcks.delete(id);
+        reject(e);
+      }
+    });
+  }
+  sendAndWaitAck(node) {
+    const id = node.attrs["id"] ?? "";
+    return new Promise((resolve2, reject) => {
+      const timer = setTimeout(() => {
+        this.#acks.delete(id);
+        reject(new Error(`no server ack for message ${id}`));
+      }, REQUEST_TIMEOUT_MS);
+      this.#acks.set(id, {
+        resolve: (n) => (clearTimeout(timer), resolve2(n)),
+        reject: (e) => (clearTimeout(timer), reject(e))
+      });
+      try {
+        this.d.send(node);
+      } catch (e) {
+        clearTimeout(timer);
+        this.#acks.delete(id);
+        reject(e);
+      }
+    });
+  }
+  // ---- pre-keys ----------------------------------------------------------------------------
+  /** Ask the server how many one-time pre-keys it still holds; top up when low. */
+  async ensurePreKeys() {
+    const res = await this.request({
+      tag: "iq",
+      attrs: { xmlns: "encrypt", type: "get", to: S_WHATSAPP_NET },
+      content: [{ tag: "count", attrs: {} }]
+    });
+    const count = Number(children(res, "count")[0]?.attrs["value"] ?? 0);
+    this.d.logger.event("prekeys.server-count", { count });
+    if (count < MIN_PREKEY_COUNT) await this.uploadPreKeys(UPLOAD_PREKEY_COUNT);
+  }
+  /**
+   * Ask the server for its own record of our uploaded key bundle (`<iq xmlns="encrypt"><digest/></iq>`,
+   * `WAWebHandleDigestKey`): a 404 means it has none at all (the record was lost server-side, or never
+   * made it through), so the bundle is re-uploaded. Any other outcome - a mismatched registration id, a
+   * malformed response, a transient server error - is only logged: WA Web itself never re-uploads for
+   * those, trusting the ordinary low-prekey-count path (`ensurePreKeys`) to refresh things eventually.
+   */
+  async validateDigestKey() {
+    let res;
+    try {
+      res = await this.request({
+        tag: "iq",
+        attrs: { xmlns: "encrypt", type: "get", to: S_WHATSAPP_NET },
+        content: [{ tag: "digest", attrs: {} }]
+      });
+    } catch (e) {
+      if (e instanceof IqError && e.code === "404") {
+        this.d.logger.event("prekeys.digest-missing", {});
+        await this.uploadPreKeys(UPLOAD_PREKEY_COUNT);
+      } else {
+        this.d.logger.event("prekeys.digest-check-failed", e);
+      }
+      return;
+    }
+    const digest = children(res, "digest")[0];
+    const regBytes = digest && children(digest, "registration")[0]?.content;
+    const regId = regBytes instanceof Uint8Array ? regBytes.reduce((acc, b) => acc * 256 + b, 0) : void 0;
+    if (regId !== void 0 && regId !== this.d.creds.registrationId)
+      this.d.logger.event("prekeys.digest-reg-id-mismatch", {
+        server: regId,
+        local: this.d.creds.registrationId
+      });
+  }
+  async uploadPreKeys(count) {
+    const keys = await this.#generatePreKeys(count);
+    const { creds } = this.d;
+    const node = {
+      tag: "iq",
+      attrs: { xmlns: "encrypt", type: "set", to: S_WHATSAPP_NET },
+      content: [
+        { tag: "registration", attrs: {}, content: be(creds.registrationId, 4) },
+        { tag: "type", attrs: {}, content: Buffer.from([5]) },
+        { tag: "identity", attrs: {}, content: creds.signedIdentityKey.publicKey },
+        { tag: "list", attrs: {}, content: keys.map(xmppPreKey) },
+        xmppSignedPreKey(creds)
+      ]
+    };
+    await this.request(node);
+    this.d.logger.event("prekeys.uploaded", { count, firstId: keys[0]?.id });
+  }
+  async #generatePreKeys(count) {
+    const { creds, storage } = this.d;
+    const keys = newPreKeys(creds.nextPreKeyId, count);
+    for (const k of keys) await storage.storePreKey(k.id, k.record);
+    creds.nextPreKeyId += count;
+    this.d.saveCreds();
+    return keys;
+  }
+  /**
+   * `<notification type="encrypt"><identity/></notification>`: the peer's primary device was re-registered
+   * (e.g. WhatsApp reinstalled) and got a new identity key. Drop our stored session for it (under the PN
+   * and LID forms, whichever we know) so the next send rebuilds it via a fresh, ADV-verified prekey fetch
+   * instead of silently encrypting to - or failing to decrypt from - the old identity. A companion device's
+   * own identity change does not affect this (only the primary's matters), and neither does our own (that
+   * would break our other devices' sessions with us).
+   */
+  async #handleIdentityChange(node) {
+    const from = node.attrs["from"];
+    if (!from) return;
+    let decoded;
+    try {
+      decoded = jidDecode(from);
+    } catch {
+      return;
+    }
+    if (decoded.device !== 0) return;
+    const { creds, storage, lids, logger } = this.d;
+    const pnUser = decoded.server === "lid" ? lids.pnUser(decoded.user) : decoded.user;
+    const lidUser = decoded.server === "lid" ? decoded.user : lids.lidUser(decoded.user);
+    const targets = new Set([decoded.user, pnUser, lidUser].filter((u) => !!u));
+    const isMe = [...targets].some(
+      (u) => creds.me && jidDecode(creds.me.id).user === u || creds.me?.lid && jidDecode(creds.me.lid).user === u
+    );
+    if (isMe) return;
+    for (const user of targets) await storage.removeSession(user, 0);
+    logger.event("identity.changed", { from });
+    this.d.onIdentityChange?.(from);
+  }
+  // ---- incoming stanzas -----------------------------------------------------------------------
+  async #process(node) {
+    const meId = this.d.creds.me?.id;
+    noteLidFromAttrs(node.attrs, this.d.lids);
+    if (node.tag === "notification") {
+      if (node.attrs["type"] === "encrypt") {
+        const count = children(node, "count")[0];
+        if (count && Number(count.attrs["value"]) < MIN_PREKEY_COUNT) {
+          await this.uploadPreKeys(UPLOAD_PREKEY_COUNT).catch(
+            (e) => this.d.logger.event("prekeys.upload-failed", e)
+          );
+        }
+        if (children(node, "identity")[0]) await this.#handleIdentityChange(node);
+      }
+      this.#sendSafe(buildAck(node, meId));
+      this.d.onNotification?.(node);
+      return;
+    }
+    if (node.tag === "receipt") {
+      this.#sendSafe(buildAck(node, meId));
+      this.d.onReceipt?.(node);
+      return;
+    }
+    await this.#processMessage(node);
+  }
+  async #processMessage(node) {
+    const { logger } = this.d;
+    const from = node.attrs["from"] ?? "";
+    const id = node.attrs["id"] ?? "";
+    const participant = node.attrs["participant"];
+    const author = participant ?? from;
+    const plaintexts = children(node, "plaintext").filter((e) => e.content instanceof Uint8Array);
+    const encs = children(node, "enc").filter((e) => e.content instanceof Uint8Array);
+    const isGroupEnc = (e) => e.attrs["type"] === "skmsg" || e.attrs["type"] === "frskmsg";
+    const ordered = [
+      ...plaintexts.map((p) => ({ ...p, attrs: { ...p.attrs, type: "plaintext" } })),
+      ...encs.filter((e) => !isGroupEnc(e)),
+      ...encs.filter(isGroupEnc)
+    ];
+    let decrypted = 0;
+    let retryable = 0;
+    const failures = [];
+    let msmsgFailed = false;
+    for (const enc2 of ordered) {
+      const type = enc2.attrs["type"] ?? "";
+      if (type !== "msmsg" && type !== "plaintext") retryable++;
+      try {
+        const data = enc2.content;
+        const plain = type === "plaintext" ? data : type === "msmsg" ? this.#decryptMsmsg(node, author, data) : await this.#decryptEnc(from, author, type, data);
+        const msg = await this.#decodeAndApply(node, plain, author, id, from, type === "msmsg");
+        decrypted++;
+        logger.event("message.decrypted", { id, from, participant, type, message: msg.json });
+        if (id && msg.json["deviceSentMessage"] && this.#isOwnAccount(author))
+          this.d.onOwnDeviceSent?.(id);
+        const decoded = { id, from, message: msg.json };
+        if (participant) decoded.participant = participant;
+        const ts = Number(node.attrs["t"]);
+        if (ts) decoded.timestamp = ts;
+        if (node.attrs["notify"]) decoded.pushName = node.attrs["notify"];
+        const rep = children(node, "reporting")[0];
+        if (rep) {
+          const tag = children(rep, "reporting_tag")[0]?.content;
+          const tok = children(rep, "reporting_token")[0];
+          decoded.reporting = {
+            ...tag instanceof Uint8Array && { tag },
+            ...tok?.content instanceof Uint8Array && { token: tok.content },
+            ...tok?.attrs["v"] && { version: Number(tok.attrs["v"]) }
+          };
+        }
+        this.d.onMessage?.(decoded);
+      } catch (error) {
+        failures.push(`${type}: ${error.message}`);
+        if (type === "msmsg") msmsgFailed = true;
+        const sideChat = type === "msmsg" && isMetaAiSideChat(from);
+        logger.event(sideChat ? "message.side-chat-undecryptable" : "message.decrypt-failed", {
+          id,
+          from,
+          participant,
+          type,
+          error
+        });
+      }
+    }
+    const botOnlyFailed = msmsgFailed && decrypted === 0 && ordered.every((e) => e.attrs["type"] === "msmsg");
+    const unavailable = children(node, "unavailable")[0];
+    const emitUnavailable = (reason) => {
+      const ts = Number(node.attrs["t"]);
+      this.d.onUnavailable?.({
+        id,
+        from,
+        ...participant && { participant },
+        ...ts && { timestamp: ts },
+        ...node.attrs["notify"] && { pushName: node.attrs["notify"] },
+        reason,
+        ...node.attrs["type"] && { kind: node.attrs["type"] }
+      });
+    };
+    if (unavailable && ordered.length === 0 && id && from)
+      emitUnavailable((unavailable.attrs["type"] ?? "unknown").slice(0, 32));
+    else if (botOnlyFailed && id && from && !isMetaAiSideChat(from)) emitUnavailable("bot");
+    if (failures.length > 0 && decrypted === 0 && retryable > 0) await this.#sendRetry(node);
+    else if (decrypted > 0 && node.attrs["type"] !== "peer_msg" && !from.endsWith("@newsletter")) {
+      const attrs = { id, to: from };
+      if (participant) attrs["participant"] = participant;
+      this.#sendSafe({ tag: "receipt", attrs });
+    }
+    this.#sendSafe(
+      buildAck(node, this.d.creds.me?.id, botOnlyFailed ? NACK_MISSING_MESSAGE_SECRET : void 0)
+    );
+  }
+  /**
+   * The call key from an offer's `<enc>` (a Signal message from the caller's device carrying `Message.call.callKey`).
+   * Returns undefined when the envelope holds no call key.
+   */
+  async decryptCallKey(author, type, data) {
+    const plain = await this.#decryptEnc(author, author, type, data);
+    const msg = protoType("Message").toObject(protoType("Message").decode(plain), {
+      bytes: Buffer
+    });
+    const key = msg.call?.callKey;
+    return key && key.length >= 32 ? key : void 0;
+  }
+  async #decryptEnc(from, author, type, data) {
+    if (type === "skmsg" || type === "frskmsg") {
+      return unpadRandomMax16(
+        await this.d.cipher.groupDecrypt(from, signalAddressString(author), data)
+      );
+    }
+    if (type !== "pkmsg" && type !== "msg") throw new Error(`unsupported enc type "${type}"`);
+    const { name, device } = signalAddress(this.d.lids.resolve(author));
+    const res = await this.d.cipher.decrypt(name, device, type, data);
+    if (res.preKeyId !== void 0) await this.d.storage.removePreKey(res.preKeyId);
+    return unpadRandomMax16(res.plaintext);
+  }
+  #pollVote(raw, voter, chat) {
+    const upd = raw["pollUpdateMessage"];
+    const key = upd?.pollCreationMessageKey;
+    const vote = upd?.vote;
+    if (!key?.id || !vote?.encPayload || !vote?.encIv) return void 0;
+    const claimedCreator = key.fromMe ? this.d.creds.me?.id ?? "" : key.participant ?? key.remoteJid ?? chat;
+    const poll2 = this.#polls.get(this.#pollKey(claimedCreator, key.id));
+    const exact = this.#secrets.byId(key.id);
+    const secrets = exact ? [exact] : [];
+    if (!secrets.length) return { pollId: key.id, error: "poll secret unknown" };
+    const creator = poll2?.creator ?? claimedCreator;
+    let lastError = "poll vote did not decrypt";
+    for (const secret of secrets) {
+      try {
+        const hashes = withAddressingFallback(
+          this.d.lids,
+          creator,
+          voter,
+          (creatorJid, voterJid) => decryptPollVote(
+            { encPayload: new Uint8Array(vote.encPayload), encIv: new Uint8Array(vote.encIv) },
+            {
+              pollCreatorJid: creatorJid,
+              pollMsgId: key.id,
+              pollSecret: secret,
+              voterJid
+            }
+          )
+        );
+        const names = poll2 ? hashes.map((h) => poll2.options.find((n) => pollOptionHash(n) === h)).filter((n) => !!n) : void 0;
+        return { pollId: key.id, selected: hashes, ...names && { options: names } };
+      } catch (e) {
+        lastError = e.message;
+      }
+    }
+    return { pollId: key.id, error: lastError };
+  }
+  /** The secret of a message we sent or received (events and polls are answered with it). */
+  secretOf(id) {
+    return this.#secrets.byId(id);
+  }
+  /** Comments and encrypted reactions: decrypted with the parent post's secret, or an error saying why not. */
+  #addon(raw, who, chat) {
+    for (const [field, useCase] of [
+      ["encCommentMessage", "Enc Comment"],
+      ["encReactionMessage", "Enc Reaction"]
+    ]) {
+      const enc2 = raw[field];
+      const key = enc2?.targetMessageKey;
+      if (!key?.id || !enc2?.encPayload || !enc2?.encIv) continue;
+      const parentSender = key.fromMe ? this.d.creds.me?.id ?? "" : key.participant ?? key.remoteJid ?? chat;
+      const secret = this.#secrets.byId(key.id);
+      if (!secret) return { kind: useCase, targetId: key.id, error: "parent secret unknown" };
+      const strip = (j) => j.replace(/:\d+@/, "@");
+      try {
+        const message = withAddressingFallback(
+          this.d.lids,
+          strip(parentSender),
+          strip(who),
+          (parentSenderJid, modifierJid) => decryptAddon(
+            { encPayload: new Uint8Array(enc2.encPayload), encIv: new Uint8Array(enc2.encIv) },
+            { parentMsgId: key.id, parentSenderJid, modifierJid, secret, useCase }
+          )
+        );
+        return { kind: useCase, targetId: key.id, message };
+      } catch (e) {
+        return { kind: useCase, targetId: key.id, error: e.message };
+      }
+    }
+    return void 0;
+  }
+  #eventResponse(raw, responder, chat) {
+    const enc2 = raw["encEventResponseMessage"];
+    const key = enc2?.eventCreationMessageKey;
+    if (!key?.id || !enc2?.encPayload || !enc2?.encIv) return void 0;
+    const creator = key.fromMe ? this.d.creds.me?.id ?? "" : key.participant ?? key.remoteJid ?? chat;
+    const secret = this.#secrets.byId(key.id);
+    if (!secret) return { eventId: key.id, error: "event secret unknown" };
+    try {
+      const r = withAddressingFallback(
+        this.d.lids,
+        creator,
+        responder,
+        (eventCreatorJid, responderJid) => decryptEventResponse(
+          { encPayload: new Uint8Array(enc2.encPayload), encIv: new Uint8Array(enc2.encIv) },
+          { eventMsgId: key.id, eventCreatorJid, responderJid, secret }
+        )
+      );
+      return { eventId: key.id, ...r };
+    } catch (e) {
+      return { eventId: key.id, error: e.message };
+    }
+  }
+  /**
+   * `secretEncryptedMessage`: an event/message/poll edit, or a poll-add-option, via the same add-on
+   * mechanism as `#addon`. `MESSAGE_SCHEDULE` and anything else `comment.ts`'s `SecretEncType` doesn't name
+   * are not this client's concern yet (see `ConditionalRevealMessage` for the former) and are skipped.
+   */
+  #secretEncrypted(raw, who, chat) {
+    const enc2 = raw["secretEncryptedMessage"];
+    const key = enc2?.targetMessageKey;
+    if (!key?.id || !enc2?.encPayload || !enc2?.encIv) return void 0;
+    const kind = SECRET_ENC_TYPE_BY_NUMBER[Number(enc2.secretEncType)];
+    if (!kind) return void 0;
+    const secret = this.#secrets.byId(key.id);
+    if (!secret) return { kind, targetId: key.id, error: "parent secret unknown" };
+    const strip = (j) => j.replace(/:\d+@/, "@");
+    let parentSender;
+    if (kind === "POLL_ADD_OPTION") {
+      const claimedCreator = key.fromMe ? this.d.creds.me?.id ?? "" : key.participant ?? key.remoteJid ?? chat;
+      const creator = this.#polls.get(this.#pollKey(claimedCreator, key.id))?.creator;
+      if (!creator) return { kind, targetId: key.id, error: "poll unknown" };
+      parentSender = creator;
+    } else {
+      const origin = this.#secrets.originOf(key.id);
+      if (!origin || origin.chat !== chat)
+        return { kind, targetId: key.id, error: "parent unknown" };
+      try {
+        if (jidDecode(strip(origin.author)).user !== jidDecode(strip(who)).user) {
+          const swapped = this.d.lids.swap(strip(who));
+          if (!swapped || jidDecode(swapped).user !== jidDecode(strip(origin.author)).user)
+            return { kind, targetId: key.id, error: "editor is not the author" };
+        }
+      } catch {
+        return { kind, targetId: key.id, error: "editor is not the author" };
+      }
+      parentSender = origin.author;
+    }
+    try {
+      const message = withAddressingFallback(
+        this.d.lids,
+        strip(parentSender),
+        strip(who),
+        (parentSenderJid, modifierJid) => decryptSecretEncrypted(
+          { encPayload: new Uint8Array(enc2.encPayload), encIv: new Uint8Array(enc2.encIv) },
+          kind,
+          { parentMsgId: key.id, parentSenderJid, modifierJid, secret }
+        )
+      );
+      return { kind, targetId: key.id, message };
+    } catch (e) {
+      return { kind, targetId: key.id, error: e.message };
+    }
+  }
+  /**
+   * The primary phone pushes its phone-number -> LID pairs for every contact once the account is LID-addressed.
+   * A forged pair would redirect our Signal sessions, so only the primary (device 0) of our own account counts.
+   */
+  #applyLidMigrationMapping(node, author, payload) {
+    const { logger, lids } = this.d;
+    let primary = false;
+    try {
+      primary = jidDecode(author).device === 0;
+    } catch {
+    }
+    if (!this.#isOwnPeer(node, author) || !primary) {
+      logger.event("lid.migration-rejected", { author });
+      return;
+    }
+    if (payload.length > MAX_LID_MIGRATION_PAYLOAD_BYTES) {
+      logger.event("lid.migration-rejected", { author, reason: "too-large", bytes: payload.length });
+      return;
+    }
+    try {
+      const T = protoType("LIDMigrationMappingSyncPayload");
+      const obj = T.toObject(T.decode(payload), { longs: String });
+      const all = obj.pnToLidMappings ?? [];
+      const pairs = [];
+      for (const m of all.slice(0, MAX_LID_MIGRATION_MAPPINGS)) {
+        const lid = m.latestLid && m.latestLid !== "0" ? m.latestLid : m.assignedLid;
+        if (!m.pn || m.pn === "0" || !lid || lid === "0") continue;
+        pairs.push([`${m.pn}@${S_WHATSAPP_NET}`, `${lid}@lid`]);
+      }
+      const learned = lids.setMany(pairs);
+      logger.event("lid.migration-mapping", {
+        count: all.length,
+        learned,
+        ...all.length > MAX_LID_MIGRATION_MAPPINGS && { truncated: true }
+      });
+    } catch (e) {
+      logger.event("lid.migration-invalid", { error: e.message });
+    }
+  }
+  /** A peer-category stanza (the phone talking to its linked devices) from our own account. */
+  #isOwnPeer(node, author) {
+    return node.attrs["category"] === "peer" && this.#isOwnAccount(author);
+  }
+  /** Is this JID (any device) one of our own account's, by phone number or LID? */
+  #isOwnAccount(jid) {
+    const me = this.d.creds.me;
+    if (!me) return false;
+    try {
+      const a = jidDecode(jid);
+      const same = (other) => {
+        const b = jidDecode(other);
+        return a.user === b.user && a.domainType === b.domainType;
+      };
+      return same(me.id) || me.lid !== void 0 && same(me.lid);
+    } catch {
+      return false;
+    }
+  }
+  /** Meta AI reply: decrypt with the secret of the message it answers (see meta-ai.ts). */
+  #decryptMsmsg(node, author, data) {
+    const { creds } = this.d;
+    const meta = children(node, "meta")[0]?.attrs ?? {};
+    const bot = children(node, "bot")[0]?.attrs ?? {};
+    const botEditTargetId = bot["edit_target_id"] || void 0;
+    const candidates = this.#secrets.candidates(
+      [botEditTargetId, meta["target_id"], node.attrs["id"]],
+      node.attrs["from"] ?? ""
+    );
+    if (candidates.length === 0)
+      throw new Error("msmsg: no messageSecret known for the original message");
+    const m = protoType("MessageSecretMessage").toObject(
+      protoType("MessageSecretMessage").decode(data),
+      {
+        bytes: Buffer
+      }
+    );
+    if (!m.encIv || !m.encPayload) throw new Error("msmsg: missing encIv/encPayload");
+    let last;
+    for (const secret of candidates) {
+      try {
+        return decryptMsmsg(
+          secret,
+          {
+            // In a 1:1 chat with the bot the stanza has no participant: the bot is `from`.
+            botJid: author,
+            meId: creds.me?.id ?? "",
+            meLid: creds.me?.lid,
+            targetSenderJid: meta["target_sender_jid"],
+            botEditTargetId,
+            metaTargetId: meta["target_id"],
+            stanzaId: node.attrs["id"]
+          },
+          m.encIv,
+          m.encPayload
+        );
+      } catch (e) {
+        last = e;
+      }
+    }
+    throw last instanceof Error ? last : new Error("msmsg decryption failed");
+  }
+  async #decodeAndApply(node, plain, author, id, chat, lenient) {
+    const T = protoType("Message");
+    let decoded = T.decode(plain);
+    if (lenient) {
+      try {
+        const unpadded = T.decode(unpadRandomMax16(plain));
+        if (Object.keys(unpadded.toJSON()).some((k) => k !== "messageContextInfo"))
+          decoded = unpadded;
+      } catch {
+      }
+    }
+    const asJson = T.toObject(decoded, { longs: String, bytes: String, enums: String });
+    const raw = T.toObject(decoded, { bytes: Buffer });
+    const secret = raw.messageContextInfo?.messageSecret;
+    if (secret && !this.#ownIds.has(id) && !this.#secrets.has(id))
+      this.#secrets.set(id, secret, chat, author);
+    const shared = raw.protocolMessage?.appStateSyncKeyShare?.keys;
+    if (shared?.length && this.d.onAppStateKeys && !this.#isOwnPeer(node, author)) {
+      this.d.logger.event("appstate.key-share-rejected", { author, count: shared.length });
+    } else if (shared?.length && this.d.onAppStateKeys) {
+      const keys = shared.flatMap(
+        (k) => k.keyId?.keyId && k.keyData?.keyData ? [{ keyId: new Uint8Array(k.keyId.keyId), keyData: new Uint8Array(k.keyData.keyData) }] : []
+      );
+      if (keys.length) this.d.onAppStateKeys(keys);
+    }
+    const lidPayload = raw.protocolMessage?.lidMigrationMappingSyncMessage?.encodedMappingPayload;
+    if (lidPayload?.length) this.#applyLidMigrationMapping(node, author, lidPayload);
+    const pdoMsg = raw.protocolMessage?.peerDataOperationRequestResponseMessage;
+    const pdo = pdoMsg?.peerDataOperationResult;
+    const pdoType = pdoMsg?.peerDataOperationRequestType;
+    if (pdo?.length && this.d.onResentMessage && (pdoType === void 0 || pdoType === PDO_PLACEHOLDER_MESSAGE_RESEND)) {
+      if (!this.#isOwnPeer(node, author)) {
+        this.d.logger.event("resend.rejected", { author });
+      } else {
+        for (const r of pdo) {
+          const bytes2 = r.placeholderMessageResendResponse?.webMessageInfoBytes;
+          if (bytes2) this.d.onResentMessage(new Uint8Array(bytes2));
+        }
+      }
+    }
+    if (pdo?.length && this.d.onFullHistorySyncResponse && (pdoType === void 0 || pdoType === PDO_FULL_HISTORY_SYNC_ON_DEMAND)) {
+      const answers = pdo.filter((r) => r.fullHistorySyncOnDemandRequestResponse);
+      if (answers.length && (!this.#isOwnPeer(node, author) || jidDecode(author).device !== 0)) {
+        this.d.logger.event("full-history.rejected", { author });
+      } else {
+        for (const r of answers) {
+          const a = r.fullHistorySyncOnDemandRequestResponse;
+          const code = a.responseCode;
+          this.d.onFullHistorySyncResponse({
+            ...a.requestMetadata?.requestId && { requestId: a.requestMetadata.requestId },
+            ...pdoMsg?.stanzaId && { stanzaId: pdoMsg.stanzaId },
+            ...code !== void 0 && {
+              responseCode: FULL_HISTORY_RESPONSE_CODES[code] ?? "UNKNOWN"
+            }
+          });
+        }
+      }
+    }
+    const hist = raw.protocolMessage?.historySyncNotification;
+    if (hist && this.d.onHistory && this.#isOwnPeer(node, author)) {
+      const b = (x) => x instanceof Uint8Array ? new Uint8Array(x) : void 0;
+      const mk = b(hist["mediaKey"]);
+      if (mk || hist["initialHistBootstrapInlinePayload"]) {
+        const inline = b(hist["initialHistBootstrapInlinePayload"]);
+        this.d.onHistory({
+          ref: {
+            ...typeof hist["directPath"] === "string" && { directPath: hist["directPath"] },
+            mediaKey: mk ?? new Uint8Array(32),
+            ...b(hist["fileSha256"]) && { fileSha256: b(hist["fileSha256"]) },
+            ...b(hist["fileEncSha256"]) && { fileEncSha256: b(hist["fileEncSha256"]) },
+            ...hist["fileLength"] !== void 0 && { fileLength: Number(hist["fileLength"]) }
+          },
+          ...typeof hist["syncType"] === "number" || typeof hist["syncType"] === "string" ? { syncType: String(hist["syncType"]) } : {},
+          ...hist["chunkOrder"] !== void 0 && { chunkOrder: Number(hist["chunkOrder"]) },
+          ...hist["progress"] !== void 0 && { progress: Number(hist["progress"]) },
+          ...inline && { inline }
+        });
+        this.#sendSafe({
+          tag: "receipt",
+          attrs: { id: node.attrs["id"] ?? "", to: node.attrs["from"] ?? "", type: "hist_sync" }
+        });
+      }
+    } else if (hist) {
+      this.d.logger.event("history.rejected", { author });
+    }
+    const skdm = raw.senderKeyDistributionMessage;
+    if (skdm?.axolotlSenderKeyDistributionMessage && skdm.groupId) {
+      await this.d.cipher.processSenderKeyDistribution(
+        skdm.groupId,
+        signalAddressString(author),
+        new Uint8Array(skdm.axolotlSenderKeyDistributionMessage)
+      );
+      this.d.logger.event("sender-key.installed", { group: skdm.groupId, author });
+    }
+    this.#notePoll(id, asJson, author);
+    const vote = this.#pollVote(raw, author, chat);
+    if (vote) asJson["pollVote"] = vote;
+    const addon = this.#addon(raw, author, chat);
+    if (addon) asJson["addon"] = addon;
+    const rsvp = this.#eventResponse(raw, author, chat);
+    if (rsvp) asJson["eventResponse"] = rsvp;
+    const secretEdit = this.#secretEncrypted(raw, author, chat);
+    if (secretEdit) asJson["secretEdit"] = secretEdit;
+    const text5 = lenient ? extractMetaAiText(asJson) : void 0;
+    return { json: text5 !== void 0 ? { ...asJson, metaAiText: text5 } : asJson };
+  }
+  /** Ask the sender to re-encrypt for us; from the 2nd attempt on, include our key bundle. */
+  async #sendRetry(node) {
+    const { creds, logger } = this.d;
+    const id = node.attrs["id"] ?? "";
+    const key = `${id}:${node.attrs["participant"] ?? ""}`;
+    const count = (this.#retryCounts.get(key) ?? 0) + 1;
+    if (count > MAX_RETRIES) {
+      logger.event("retry.giving-up", { id });
+      const from = node.attrs["from"] ?? "";
+      const participant = node.attrs["participant"];
+      if (id && from)
+        this.d.onUndecryptable?.({
+          remoteJid: from,
+          id,
+          fromMe: false,
+          ...participant && { participant }
+        });
+      return;
+    }
+    this.#retryCounts.set(key, count);
+    const attrs = { id, type: "retry", to: node.attrs["from"] ?? "" };
+    if (node.attrs["recipient"]) attrs["recipient"] = node.attrs["recipient"];
+    if (node.attrs["participant"]) attrs["participant"] = node.attrs["participant"];
+    const content = [
+      {
+        tag: "retry",
+        attrs: { count: String(count), id, t: node.attrs["t"] ?? "", v: "1", error: "1" }
+      },
+      { tag: "registration", attrs: {}, content: be(creds.registrationId, 4) }
+    ];
+    if (count > 1 && creds.account) {
+      const [pre] = await this.#generatePreKeys(1);
+      content.push({
+        tag: "keys",
+        attrs: {},
+        content: [
+          { tag: "type", attrs: {}, content: Buffer.from([5]) },
+          { tag: "identity", attrs: {}, content: creds.signedIdentityKey.publicKey },
+          xmppPreKey(pre),
+          xmppSignedPreKey(creds),
+          { tag: "device-identity", attrs: {}, content: creds.account }
+        ]
+      });
+    }
+    this.#sendSafe({ tag: "receipt", attrs, content });
+    logger.event("retry.sent", { id, count, withKeys: count > 1 });
+  }
+  #sendSafe(node) {
+    try {
+      this.d.send(node);
+    } catch (error) {
+      this.d.logger.event("send.failed", { tag: node.tag, error });
+    }
+  }
+};
+var xmppPreKey = (k) => ({
+  tag: "key",
+  attrs: {},
+  content: [
+    { tag: "id", attrs: {}, content: be(k.id, 3) },
+    { tag: "value", attrs: {}, content: k.publicKey }
+  ]
+});
+var xmppSignedPreKey = (creds) => ({
+  tag: "skey",
+  attrs: {},
+  content: [
+    { tag: "id", attrs: {}, content: be(creds.signedPreKey.keyId, 3) },
+    { tag: "value", attrs: {}, content: creds.signedPreKey.publicKey },
+    { tag: "signature", attrs: {}, content: creds.signedPreKey.signature }
+  ]
+});
+
 // src/client/antiban.ts
 import { createHash as createHash2 } from "crypto";
 var AntiBanError = class extends Error {
@@ -4023,8 +5363,130 @@ var AntiBan = class {
   }
 };
 
+// src/client/features/message/content-type.ts
+function getContentType(content) {
+  if (!content) return void 0;
+  const keys = Object.keys(content).filter(
+    (k) => content[k] != null && k !== "senderKeyDistributionMessage" && k !== "messageContextInfo"
+  );
+  return keys[0];
+}
+var FP_WRAPPERS = [
+  "ephemeralMessage",
+  "viewOnceMessage",
+  "viewOnceMessageV2",
+  "viewOnceMessageV2Extension",
+  "documentWithCaptionMessage",
+  "groupMentionedMessage",
+  "botInvokeMessage",
+  "associatedChildMessage",
+  "pollCreationOptionImageMessage",
+  "eventCoverImage",
+  "groupStatusMessage",
+  "groupStatusMessageV2",
+  "groupStatusMentionMessage",
+  "statusAddYours",
+  "statusMentionMessage",
+  "questionMessage",
+  "questionReplyMessage",
+  "spoilerMessage",
+  "lottieStickerMessage",
+  "audioStickerMessage",
+  "limitSharingMessage",
+  "newsletterAdminProfileMessage",
+  "newsletterAdminProfileStatusMessage",
+  "pollCreationMessageV4",
+  "botForwardedMessage",
+  "editedMessage"
+];
+var SEND_TYPE_WRAPPERS = [
+  "ephemeralMessage",
+  "viewOnceMessage",
+  "viewOnceMessageV2",
+  "viewOnceMessageV2Extension",
+  "documentWithCaptionMessage",
+  "groupMentionedMessage",
+  "spoilerMessage",
+  "lottieStickerMessage",
+  "audioStickerMessage",
+  "associatedChildMessage",
+  "questionMessage",
+  "botInvokeMessage",
+  "editedMessage"
+];
+function unwrapForSend(content) {
+  let c = content ?? void 0;
+  for (let depth = 0; c && depth < 5; depth++) {
+    const wrapper = SEND_TYPE_WRAPPERS.map(
+      (k) => c[k]
+    ).find((w) => w?.message);
+    if (!wrapper) break;
+    c = wrapper.message;
+  }
+  return c;
+}
+function eventKind(content) {
+  const c = unwrapForSend(content);
+  if (!c) return void 0;
+  if (c["eventMessage"]) return "creation";
+  const enc2 = c["secretEncryptedMessage"];
+  if (enc2 && (enc2.secretEncType === "EVENT_EDIT" || enc2.secretEncType === 1)) return "edit";
+  return void 0;
+}
+function normalizeMessageContent(content) {
+  let c = content ?? void 0;
+  for (let depth = 0; c && depth < 5; depth++) {
+    const wrapper = FP_WRAPPERS.map(
+      (k) => c[k]
+    ).find((w) => w?.message);
+    if (!wrapper) break;
+    c = wrapper.message;
+  }
+  return c;
+}
+function hasFpWrapper(content, key) {
+  let c = content ?? void 0;
+  for (let depth = 0; c && depth < 5; depth++) {
+    if (c[key]?.message) return true;
+    const next = FP_WRAPPERS.map(
+      (k) => c[k]?.message
+    ).find(Boolean);
+    if (!next) break;
+    c = next;
+  }
+  return false;
+}
+var isAudioSticker = (content) => hasFpWrapper(content, "audioStickerMessage");
+var isLottieSticker = (content) => hasFpWrapper(content, "lottieStickerMessage");
+function audioStickerSound(content) {
+  const sticker = normalizeMessageContent(content)?.["stickerMessage"];
+  return sticker?.audioMessage ? { audioMessage: sticker.audioMessage } : void 0;
+}
+function stickerReactionParentKey(content) {
+  const assoc = content?.["messageContextInfo"]?.messageAssociation;
+  if (!assoc || assoc["associationType"] !== "STICKER_ANNOTATION") return void 0;
+  return assoc["parentMessageKey"];
+}
+function nativeFlowReplyId(reply) {
+  const flow = reply?.["nativeFlowResponseMessage"];
+  if (!flow?.paramsJson) return void 0;
+  try {
+    const p = JSON.parse(flow.paramsJson);
+    const id = p.id ?? p.selected_id;
+    return typeof id === "string" && id ? id : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function messageText(content) {
+  const c = normalizeMessageContent(content);
+  if (!c) return void 0;
+  const get = (k) => c[k];
+  return (typeof c["conversation"] === "string" ? c["conversation"] : void 0) ?? get("extendedTextMessage")?.["text"] ?? get("imageMessage")?.["caption"] ?? get("videoMessage")?.["caption"] ?? get("documentMessage")?.["caption"] ?? get("buttonsResponseMessage")?.["selectedButtonId"] ?? get("listResponseMessage")?.["singleSelectReply"]?.selectedRowId ?? get("templateButtonReplyMessage")?.["selectedId"] ?? nativeFlowReplyId(get("interactiveResponseMessage"));
+}
+
 // src/client/sender.ts
-import { createHash as createHash3, randomBytes as randomBytes2 } from "crypto";
+import { createHash as createHash3, randomBytes as randomBytes4 } from "crypto";
 import { existsSync as existsSync3, mkdirSync as mkdirSync3, readFileSync as readFileSync4, renameSync as renameSync3, writeFileSync as writeFileSync4 } from "fs";
 import { dirname as dirname2 } from "path";
 
@@ -4199,7 +5661,7 @@ var TcTokens = class {
 };
 
 // src/client/reporting.ts
-import { createHmac as createHmac2, hkdfSync as hkdfSync2 } from "crypto";
+import { createHmac as createHmac2, hkdfSync as hkdfSync5 } from "crypto";
 var IMG = { f: 17, s: [{ f: 21 }, { f: 22 }] };
 var FIELDS = [
   { f: 1 },
@@ -4290,14 +5752,14 @@ function extract(data, cfg) {
   while (i < data.length) {
     const tag = readVarint(data, i);
     if (!tag) return void 0;
-    const num3 = tag.value >> 3;
+    const num5 = tag.value >> 3;
     const wire = tag.value & 7;
     const start = i;
     i += tag.bytes;
-    const field = cfg.get(num3);
+    const field = cfg.get(num5);
     const keepOrSkip = (end) => {
       if (end > data.length) return false;
-      if (field) out.push({ num: num3, bytes: Buffer.from(data.subarray(start, end)) });
+      if (field) out.push({ num: num5, bytes: Buffer.from(data.subarray(start, end)) });
       i = end;
       return true;
     };
@@ -4321,12 +5783,12 @@ function extract(data, cfg) {
         if (!sub) return void 0;
         if (sub.length > 0)
           out.push({
-            num: num3,
+            num: num5,
             bytes: Buffer.concat([writeVarint(tag.value), writeVarint(sub.length), sub])
           });
         i = valEnd;
       } else {
-        out.push({ num: num3, bytes: Buffer.from(data.subarray(start, valEnd)) });
+        out.push({ num: num5, bytes: Buffer.from(data.subarray(start, valEnd)) });
         i = valEnd;
       }
     } else {
@@ -4347,7 +5809,7 @@ function reportingNode(encodedMessage, messageSecret, key) {
     Buffer.from(key.to),
     Buffer.from("Report Token")
   ]);
-  const secret = Buffer.from(hkdfSync2("sha256", messageSecret, Buffer.alloc(0), info, 32));
+  const secret = Buffer.from(hkdfSync5("sha256", messageSecret, Buffer.alloc(0), info, 32));
   const content = extract(encodedMessage, COMPILED);
   if (!content || content.length === 0) return void 0;
   const token = createHmac2("sha256", secret).update(content).digest().subarray(0, 16);
@@ -4359,15 +5821,15 @@ function reportingNode(encodedMessage, messageSecret, key) {
 }
 
 // src/client/sender.ts
-var S_WHATSAPP_NET = "s.whatsapp.net";
+var S_WHATSAPP_NET2 = "s.whatsapp.net";
 var SENT_CACHE_SIZE = 500;
 var MAX_RESEND_COUNT = 5;
 var RESEND_BUCKET_BURST = 20;
 var RESEND_BUCKET_REFILL_PER_MIN = 10;
 var RESEND_BUCKET_CACHE_SIZE = 500;
-var children = (n, tag) => Array.isArray(n.content) ? n.content.filter((c) => tag === void 0 || c.tag === tag) : [];
+var children2 = (n, tag) => Array.isArray(n.content) ? n.content.filter((c) => tag === void 0 || c.tag === tag) : [];
 function padRandomMax16(data) {
-  const n = (randomBytes2(1)[0] & 15) + 1;
+  const n = (randomBytes4(1)[0] & 15) + 1;
   return Buffer.concat([data, Buffer.alloc(n, n)]);
 }
 function generateMessageId(meId) {
@@ -4376,7 +5838,7 @@ function generateMessageId(meId) {
   const user = jidDecode(meId).user;
   data.write(user, 8);
   data.write("@c.us", 8 + user.length);
-  randomBytes2(16).copy(data, 28);
+  randomBytes4(16).copy(data, 28);
   return "3EB0" + createHash3("sha256").update(data).digest("hex").toUpperCase().slice(0, 18);
 }
 function deviceOf(id = "") {
@@ -4397,7 +5859,7 @@ function participantHash(jids) {
 var Sender = class {
   constructor(d) {
     this.d = d;
-    this.#memory = d.senderKeyMemoryPath && existsSync3(d.senderKeyMemoryPath) ? JSON.parse(readFileSync4(d.senderKeyMemoryPath, "utf8")) : {};
+    this.#memory = this.#loadMemory();
   }
   d;
   /** Recently sent messages, kept so a device that could not decrypt one can be answered (retry receipts). */
@@ -4414,6 +5876,9 @@ var Sender = class {
   #resendBuckets = /* @__PURE__ */ new Map();
   /** `group|senderKeyId` -> the devices that already got that sender key (keyed by the key's owner: see #groupStanza). */
   #memory;
+  /** Bumped whenever a group's sender key is thrown away (split send): a normal send that was staged before
+   * that must not commit its "who has our key" entry afterwards, it would describe a key that no longer exists. */
+  #memoryGen = /* @__PURE__ */ new Map();
   /** Send plain text to a user or group JID. Returns the message id. */
   async sendText(to, text5) {
     return this.sendMessage(to, { extendedTextMessage: { text: text5 } });
@@ -4452,9 +5917,17 @@ var Sender = class {
     }
     this.#remember(id, to, withSecret);
     this.d.onSent?.(id, to, withSecret);
-    const stanza = to.endsWith("@g.us") || to === "status@broadcast" ? await this.#groupStanza(id, to, withSecret, opts) : await this.#directStanza(id, to, withSecret, opts);
+    let commitMemory;
+    let stanza;
+    if (to.endsWith("@g.us") || to === "status@broadcast") {
+      ;
+      ({ stanza, commit: commitMemory } = await this.#groupStanza(id, to, withSecret, opts));
+    } else {
+      stanza = await this.#directStanza(id, to, withSecret, opts);
+    }
     this.d.logger.event("send.message", { id, to });
     await this.d.receiver.sendAndWaitAck(stanza);
+    commitMemory?.();
     if (!to.endsWith("@g.us") && to !== "status@broadcast" && !message["protocolMessage"])
       this.d.tc?.issueTo(this.d.lids.resolve(to), (n) => this.d.receiver.request(n));
     this.d.logger.event("send.acked", { id, to });
@@ -4493,36 +5966,7 @@ var Sender = class {
       if (!decoded.user || !decoded.server) return "";
       return `${decoded.user}@${decoded.server}`;
     };
-    const unwrapMessage = (message) => {
-      let inner = message;
-      const wrappers = [
-        "ephemeralMessage",
-        "viewOnceMessage",
-        "viewOnceMessageV2",
-        "viewOnceMessageV2Extension",
-        "documentWithCaptionMessage",
-        "deviceSentMessage",
-        "associatedChildMessage",
-        // Sticker wrappers carry an inner `stickerMessage`; without unwrapping them here the
-        // classifier would miss it and the stanza goes out as text / media-without-mediatype,
-        // the shape the server drops.
-        "lottieStickerMessage",
-        "audioStickerMessage"
-      ];
-      while (inner && typeof inner === "object") {
-        let unwrapped = false;
-        for (const key of wrappers) {
-          const container = inner[key];
-          if (container?.message && typeof container.message === "object") {
-            inner = container.message;
-            unwrapped = true;
-            break;
-          }
-        }
-        if (!unwrapped) break;
-      }
-      return inner ?? message;
-    };
+    const unwrapMessage = unwrapSentContent;
     const getMediaType = (message) => {
       const msg = unwrapMessage(message);
       if (msg["imageMessage"]) return "image";
@@ -4547,7 +5991,7 @@ var Sender = class {
       if (msg["pollCreationMessage"] || msg["pollCreationMessageV2"] || msg["pollCreationMessageV3"] || msg["pollCreationMessageV4"] || msg["pollCreationMessageV5"]) {
         return "poll";
       }
-      if (msg["eventMessage"]) return "event";
+      if (eventKind(msg)) return "event";
       return "text";
     };
     const buildMessage = async (raw) => {
@@ -4558,15 +6002,12 @@ var Sender = class {
     };
     const resetSenderKey = async (senderJid2) => {
       const senderKeyId = signalAddressString(senderJid2);
-      const memoryKey = `${jid}|${senderKeyId}`;
       const storage = this.d.storage;
       if (!("removeSenderKey" in storage) || typeof storage.removeSenderKey !== "function") {
         throw new Error("sendSplitGroupMessage requires SignalStorage.removeSenderKey");
       }
       await storage.removeSenderKey(`${jid}::${senderKeyId}`);
-      delete this.#memory[jid];
-      delete this.#memory[memoryKey];
-      this.#saveMemory();
+      this.#forgetGroupKeys(jid);
     };
     const sendValidSkmsg = async (contentMessage2, msgId2, addressingMode2, senderJid2, targetJids) => {
       if (!targetJids.length) return;
@@ -4638,15 +6079,11 @@ var Sender = class {
       }
       const reporting = this.#reporting(msgId2, senderJid2, jid, contentMessage2);
       if (reporting) content.push(reporting);
-      if (msgType === "event" && !options.stanzaAttrs?.["edit"]) {
-        content.push({ tag: "meta", attrs: { event_type: "creation" } });
-      }
+      const eventMeta = eventMetaNode(unwrapMessage(contentMessage2), additionalNodes);
+      if (eventMeta) content.push(eventMeta);
       if (additionalNodes.length) {
         content.push(...additionalNodes);
       }
-      const memoryKey = `${jid}|${senderKeyId}`;
-      this.#memory[memoryKey] = [...new Set(targetJids)];
-      this.#saveMemory();
       const phash = participantHash([.../* @__PURE__ */ new Set([...targetJids, senderJid2])]);
       await receiver.sendAndWaitAck({
         tag: "message",
@@ -4654,6 +6091,7 @@ var Sender = class {
           id: msgId2,
           to: jid,
           type: msgType,
+          ...eventEditAttrs(unwrapMessage(contentMessage2)),
           addressing_mode: addressingMode2,
           phash,
           ...additionalAttributes,
@@ -4716,11 +6154,15 @@ var Sender = class {
       nonAdmins: nonAdminJids.length,
       pmode2
     });
-    await sleep2(waitMs);
-    await sendValidSkmsg(selfMessage, nonAdminMsgId, addressingMode, senderJid, nonAdminJids);
-    if (contentMessage) {
-      await sleep2(adminWaitMs);
-      await sendValidSkmsg(contentMessage, adminMsgId, addressingMode, senderJid, adminJids);
+    try {
+      await sleep2(waitMs);
+      await sendValidSkmsg(selfMessage, nonAdminMsgId, addressingMode, senderJid, nonAdminJids);
+      if (contentMessage) {
+        await sleep2(adminWaitMs);
+        await sendValidSkmsg(contentMessage, adminMsgId, addressingMode, senderJid, adminJids);
+      }
+    } finally {
+      this.#forgetGroupKeys(jid);
     }
     logger.event("send.acked", { id: msgId, to: jid });
     return {
@@ -4789,12 +6231,14 @@ var Sender = class {
   /**
    * Send a "peer" message to our own primary phone (device 0): app-state key requests and similar
    * device-to-device traffic. Wrapped as a deviceSentMessage like every message to our own devices.
+   * `requestedId` lets a request carry its own stanza id inside its payload (the phone echoes it in the answer).
    */
-  async sendPeerMessage(message) {
+  async sendPeerMessage(message, requestedId) {
     const { creds, logger } = this.d;
     if (!creds.me) throw new Error("not paired");
-    const meBare = `${jidDecode(creds.me.id).user}@${S_WHATSAPP_NET}`;
-    const id = generateMessageId(creds.me.id);
+    const id = requestedId ?? generateMessageId(creds.me.id);
+    const meBare = `${jidDecode(creds.me.id).user}@${S_WHATSAPP_NET2}`;
+    if (this.#sent.has(id)) throw new Error(`message id ${id} was already sent`);
     this.#sent.set(id, {
       to: meBare,
       message,
@@ -4882,7 +6326,7 @@ var Sender = class {
       logger.event("retry.rejected", { id, target, reason: "not an original recipient" });
       return false;
     }
-    const retry = children(receipt, "retry")[0];
+    const retry = children2(receipt, "retry")[0];
     const claimed = Number(retry?.attrs["count"] ?? 1);
     const resendKey = `${id}|${target}`;
     const done = this.#resends.get(resendKey) ?? 0;
@@ -4895,9 +6339,9 @@ var Sender = class {
     if (this.#resends.size > SENT_CACHE_SIZE * 4)
       this.#resends.delete(this.#resends.keys().next().value);
     const count = Math.min(Math.max(claimed, done + 1), MAX_RESEND_COUNT);
-    const keys = children(receipt, "keys")[0];
+    const keys = children2(receipt, "keys")[0];
     if (keys) {
-      const registration = children(receipt, "registration")[0]?.content;
+      const registration = children2(receipt, "registration")[0]?.content;
       const node = {
         tag: "user",
         attrs: { jid: target },
@@ -4928,6 +6372,7 @@ var Sender = class {
     const attrs = {
       id,
       type: messageType(cached.message),
+      ...eventEditAttrs(cached.message),
       ...cached.stanzaAttrs
     };
     if (isGroup) {
@@ -4947,6 +6392,8 @@ var Sender = class {
     ];
     if (creds.account) content.push({ tag: "device-identity", attrs: {}, content: creds.account });
     if (cached.to.endsWith("@s.whatsapp.net")) content.push({ tag: "bot", attrs: { biz_bot: "1" } });
+    const eventMeta = eventMetaNode(cached.message, cached.extraNodes);
+    if (eventMeta) content.push(eventMeta);
     content.push(...cached.extraNodes ?? []);
     await this.d.receiver.sendAndWaitAck({ tag: "message", attrs, content });
     logger.event("retry.resent", { id, target, count });
@@ -4960,7 +6407,7 @@ var Sender = class {
     const meLidUser = creds.me?.lid ? jidDecode(creds.me.lid).user : void 0;
     const res = await receiver.request({
       tag: "iq",
-      attrs: { to: S_WHATSAPP_NET, type: "get", xmlns: "usync" },
+      attrs: { to: S_WHATSAPP_NET2, type: "get", xmlns: "usync" },
       content: [
         {
           tag: "usync",
@@ -4989,24 +6436,24 @@ var Sender = class {
         }
       ]
     });
-    const list = children(children(children(res, "usync")[0] ?? res, "list")[0] ?? res, "user");
+    const list = children2(children2(children2(res, "usync")[0] ?? res, "list")[0] ?? res, "user");
     const out = [];
     for (const user of list) {
       const jid = user.attrs["jid"] ?? "";
-      const error = children(user, "error")[0];
+      const error = children2(user, "error")[0];
       if (error) {
         this.d.logger.event("send.devices-error", { jid, code: error.attrs["code"] });
         continue;
       }
       const { user: u, server: server2 } = jidDecode(jid);
-      const lid = children(user, "lid")[0]?.attrs["val"];
+      const lid = children2(user, "lid")[0]?.attrs["val"];
       if (lid && server2 !== "lid") {
         this.#lidAlias.set(u, jidDecode(lid).user);
         this.d.lids.set(jid, lid);
       }
-      const devicesNode = children(user, "devices")[0] ?? user;
-      const deviceList = children(children(devicesNode, "device-list")[0] ?? devicesNode, "device");
-      const keyIndexBytes = children(devicesNode, "key-index-list")[0]?.content;
+      const devicesNode = children2(user, "devices")[0] ?? user;
+      const deviceList = children2(children2(devicesNode, "device-list")[0] ?? devicesNode, "device");
+      const keyIndexBytes = children2(devicesNode, "key-index-list")[0]?.content;
       const anchor = this.#primaryIdentities.get(u);
       let decodedKeyIndex;
       let keyIndexListInvalid = false;
@@ -5054,7 +6501,7 @@ var Sender = class {
     if (!missing.length) return;
     const res = await this.d.receiver.request({
       tag: "iq",
-      attrs: { xmlns: "encrypt", type: "get", to: S_WHATSAPP_NET },
+      attrs: { xmlns: "encrypt", type: "get", to: S_WHATSAPP_NET2 },
       content: [
         {
           tag: "key",
@@ -5066,15 +6513,15 @@ var Sender = class {
         }
       ]
     });
-    const users = children(children(res, "list")[0] ?? res, "user");
+    const users = children2(children2(res, "list")[0] ?? res, "user");
     const primaryAnchor = /* @__PURE__ */ new Map();
     const byDevice = [...users].sort(
       (x, y) => jidDecode(x.attrs["jid"] ?? "").device - jidDecode(y.attrs["jid"] ?? "").device
     );
     for (const user of byDevice) {
       const jid = user.attrs["jid"] ?? "";
-      if (children(user, "error").length) {
-        this.d.logger.event("send.prekey-error", { jid, error: children(user, "error")[0]?.attrs });
+      if (children2(user, "error").length) {
+        this.d.logger.event("send.prekey-error", { jid, error: children2(user, "error")[0]?.attrs });
         continue;
       }
       const bundle = parseBundle(user);
@@ -5123,9 +6570,10 @@ var Sender = class {
   async #directStanza(id, to, message, opts) {
     const { creds } = this.d;
     const meUser = jidDecode(creds.me.id).user;
-    const ownBare = `${meUser}@${S_WHATSAPP_NET}`;
-    const selfChat = jidDecode(to).user === meUser;
+    const ownBare = `${meUser}@${S_WHATSAPP_NET2}`;
     const toUser = jidDecode(to).user;
+    const meLidUser = creds.me?.lid ? jidDecode(creds.me.lid).user : void 0;
+    const selfChat = toUser === meUser || !!meLidUser && toUser === meLidUser;
     const mineOf = (ds) => ds.filter(
       (d) => d.user === meUser || d.user === (creds.me?.lid ? jidDecode(creds.me.lid).user : "#")
     );
@@ -5137,7 +6585,7 @@ var Sender = class {
     let others = othersOf(devices, mine);
     if (!others.length && !selfChat) {
       const toJid = jidDecode(to);
-      const altServer = toJid.server === "lid" ? S_WHATSAPP_NET : "lid";
+      const altServer = toJid.server === "lid" ? S_WHATSAPP_NET2 : "lid";
       const altUser = toJid.server === "lid" ? this.d.lids.pnUser(toJid.user) : this.d.lids.lidUser(toJid.user);
       if (altUser) {
         const altJid = toJid.device ? `${altUser}:${toJid.device}@${altServer}` : `${altUser}@${altServer}`;
@@ -5202,8 +6650,8 @@ var Sender = class {
       message
     );
     if (reporting) content.push(reporting);
-    if (messageType(message) === "event" && !opts.stanzaAttrs?.["edit"])
-      content.push({ tag: "meta", attrs: { event_type: "creation" } });
+    const eventMeta = eventMetaNode(message, opts.extraNodes);
+    if (eventMeta) content.push(eventMeta);
     if (to.endsWith("@s.whatsapp.net")) content.push({ tag: "bot", attrs: { biz_bot: "1" } });
     const tc = this.#tcToken(to);
     if (tc) content.push({ tag: "tctoken", attrs: {}, content: tc });
@@ -5219,7 +6667,8 @@ var Sender = class {
         id,
         to,
         type: messageType(message),
-        ...peerRecipientPn && { peer_recipient_pn: `${peerRecipientPn}@${S_WHATSAPP_NET}` },
+        ...eventEditAttrs(message),
+        ...peerRecipientPn && { peer_recipient_pn: `${peerRecipientPn}@${S_WHATSAPP_NET2}` },
         ...opts.devices && !selfChat && { device_fanout: "false" },
         ...opts.stanzaAttrs
       },
@@ -5252,10 +6701,10 @@ var Sender = class {
       attrs: { type: "get", xmlns: "w:g2", to: group },
       content: [{ tag: "query", attrs: { request: "interactive" } }]
     });
-    const g = children(res, "group")[0];
+    const g = children2(res, "group")[0];
     if (!g) throw new Error(`no group metadata for ${group}`);
     const roles = {};
-    for (const p of children(g, "participant")) {
+    for (const p of children2(g, "participant")) {
       const jid = p.attrs["jid"] ?? "";
       const other = p.attrs["phone_number"] ?? p.attrs["lid"];
       if (jid && other) this.d.lids.set(jid, other);
@@ -5268,7 +6717,7 @@ var Sender = class {
       }
     }
     return {
-      participants: children(g, "participant").map((p) => p.attrs["jid"] ?? "").filter(Boolean),
+      participants: children2(g, "participant").map((p) => p.attrs["jid"] ?? "").filter(Boolean),
       addressingMode: g.attrs["addressing_mode"] ?? "lid",
       roles
     };
@@ -5319,13 +6768,18 @@ var Sender = class {
             }
           ]
         });
-        known.add(t.jid);
       }
+    }
+    const gen = this.#memoryGen.get(group) ?? 0;
+    const commit = () => {
+      if (!fresh.length || (this.#memoryGen.get(group) ?? 0) !== gen) return;
       for (const k of Object.keys(this.#memory))
         if (k === group || k.startsWith(`${group}|`) && k !== memoryKey) delete this.#memory[k];
-      this.#memory[memoryKey] = [...known];
+      this.#memory[memoryKey] = [
+        .../* @__PURE__ */ new Set([...this.#memory[memoryKey] ?? [], ...fresh.map((d) => d.jid)])
+      ];
       this.#saveMemory();
-    }
+    };
     if (isStatus) {
       const already = new Set(nodes.map((n) => n.attrs["jid"]));
       for (const p of participants) {
@@ -5351,20 +6805,24 @@ var Sender = class {
         tag: "meta",
         attrs: { status_setting: opts.statusPrivacy ?? "contacts", session_scope: "status" }
       });
-    if (messageType(message) === "event" && !opts.stanzaAttrs?.["edit"])
-      content.push({ tag: "meta", attrs: { event_type: "creation" } });
+    const eventMeta = eventMetaNode(message, opts.extraNodes);
+    if (eventMeta) content.push(eventMeta);
     content.push(...opts.extraNodes ?? []);
     const phash = isStatus ? void 0 : participantHash([.../* @__PURE__ */ new Set([...devices.map((d) => d.jid), senderId])]);
     return {
-      tag: "message",
-      attrs: {
-        id,
-        to: group,
-        type: messageType(message),
-        ...isStatus ? {} : { addressing_mode: addressingMode, phash },
-        ...opts.stanzaAttrs
+      stanza: {
+        tag: "message",
+        attrs: {
+          id,
+          to: group,
+          type: messageType(message),
+          ...eventEditAttrs(message),
+          ...isStatus ? {} : { addressing_mode: addressingMode, phash },
+          ...opts.stanzaAttrs
+        },
+        content
       },
-      content
+      commit
     };
   }
   /**
@@ -5381,12 +6839,57 @@ var Sender = class {
       to: to.replace(/:\d+@/, "@")
     });
   }
+  /**
+   * Reads the "who has our sender key" file. A missing, unreadable or corrupt file just means "nobody is known to
+   * have it" (the next send re-distributes the key, which is always safe). Entries that are not
+   * `<group>|<senderKeyId>` with a list of device JIDs (e.g. a leftover `<group>#only0|...` key from an older
+   * split send) and entries of a sender key other than our current one are dropped.
+   */
+  #loadMemory() {
+    const path = this.d.senderKeyMemoryPath;
+    const out = {};
+    if (!path || !existsSync3(path)) return out;
+    let raw;
+    try {
+      raw = JSON.parse(readFileSync4(path, "utf8"));
+    } catch {
+      return out;
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+    const me = this.d.creds.me;
+    const current = me ? /* @__PURE__ */ new Set([signalAddressString(me.id), ...me.lid ? [signalAddressString(me.lid)] : []]) : void 0;
+    for (const [key, devices] of Object.entries(raw)) {
+      const m = /^([^|#]+@(?:g\.us|broadcast))\|([^|]+)$/.exec(key);
+      if (!m || current && !current.has(m[2])) continue;
+      if (!Array.isArray(devices) || !devices.every((x) => typeof x === "string")) continue;
+      out[key] = [...new Set(devices)];
+    }
+    return out;
+  }
+  /** Forgets who holds our sender key for this group (every key id, plus the pre-keyed legacy entry), and
+   * invalidates sends that staged a commit before. */
+  #forgetGroupKeys(group) {
+    this.#memoryGen.set(group, (this.#memoryGen.get(group) ?? 0) + 1);
+    let changed = false;
+    for (const k of Object.keys(this.#memory))
+      if (k === group || k.startsWith(`${group}|`)) {
+        delete this.#memory[k];
+        changed = true;
+      }
+    if (changed) this.#saveMemory();
+  }
+  /** Best effort: the message is already out when this runs after an ack, so a full disk must not turn a
+   * delivered send into a thrown error. The in-memory state stays correct for this process either way. */
   #saveMemory() {
     const path = this.d.senderKeyMemoryPath;
     if (!path) return;
-    mkdirSync3(dirname2(path), { recursive: true, mode: 448 });
-    writeFileSync4(`${path}.tmp`, JSON.stringify(this.#memory), { mode: 384 });
-    renameSync3(`${path}.tmp`, path);
+    try {
+      mkdirSync3(dirname2(path), { recursive: true, mode: 448 });
+      writeFileSync4(`${path}.tmp`, JSON.stringify(this.#memory), { mode: 384 });
+      renameSync3(`${path}.tmp`, path);
+    } catch (err) {
+      this.d.logger.event("send.sender-key-memory.save-failed", { error: String(err) });
+    }
   }
 };
 function channelPost(message) {
@@ -5403,33 +6906,50 @@ function withMessageSecret(message) {
     return message;
   const info = message["messageContextInfo"] ?? {};
   if (info["messageSecret"]) return message;
-  return { ...message, messageContextInfo: { ...info, messageSecret: randomBytes2(32) } };
+  return { ...message, messageContextInfo: { ...info, messageSecret: randomBytes4(32) } };
+}
+function unwrapSentContent(message) {
+  const device = message["deviceSentMessage"]?.message;
+  const inner = device ?? message;
+  return unwrapForSend(inner) ?? inner;
+}
+function eventEditAttrs(message) {
+  return eventKind(message) === "edit" ? { edit: "1" } : {};
+}
+function eventMetaNode(message, supplied) {
+  const kind = eventKind(message);
+  if (!kind) return void 0;
+  if (supplied?.some((n) => n.tag === "meta" && n.attrs["event_type"] !== void 0))
+    return void 0;
+  return { tag: "meta", attrs: { event_type: kind } };
 }
 function messageType(message) {
-  const sticker = message["lottieStickerMessage"]?.message ?? message["audioStickerMessage"]?.message;
-  if (sticker) return messageType(sticker);
-  const q = message["questionMessage"]?.message;
-  if (q) return messageType(q);
-  const v = message["viewOnceMessage"]?.message;
-  if (v?.["eventMessage"]) return "event";
-  if (message["reactionMessage"]) return "reaction";
-  if (message["pollCreationMessage"] || message["pollCreationMessageV2"] || message["pollCreationMessageV3"] || message["pollCreationMessageV5"])
+  if (eventKind(message)) return "event";
+  const m = unwrapForSend(message) ?? message;
+  if (m["reactionMessage"]) return "reaction";
+  if (m["pollCreationMessage"] || m["pollCreationMessageV2"] || m["pollCreationMessageV3"] || m["pollCreationMessageV5"])
     return "poll";
-  if (message["pollCreationOptionImageMessage"]) return "media";
-  if (["imageMessage", "videoMessage", "audioMessage", "documentMessage", "stickerMessage"].some(
-    (k) => message[k]
-  ))
+  if (message["pollCreationOptionImageMessage"] || m["pollCreationOptionImageMessage"])
+    return "media";
+  if ([
+    "imageMessage",
+    "videoMessage",
+    "audioMessage",
+    "documentMessage",
+    "stickerMessage",
+    "ptvMessage"
+  ].some((k) => m[k]))
     return "media";
   return "text";
 }
 function parseBundle(user) {
   const bytes2 = (n, tag) => {
-    const c = n && children(n, tag)[0]?.content;
+    const c = n && children2(n, tag)[0]?.content;
     return c instanceof Uint8Array ? c : void 0;
   };
   const uint = (b) => b ? b.reduce((acc, x) => acc * 256 + x, 0) : NaN;
-  const skey = children(user, "skey")[0];
-  const key = children(user, "key")[0];
+  const skey = children2(user, "skey")[0];
+  const key = children2(user, "key")[0];
   const identityKey = bytes2(user, "identity");
   const signedPreKeyPublic = bytes2(skey, "value");
   const signedPreKeySignature = bytes2(skey, "signature");
@@ -5448,96 +6968,188 @@ function parseBundle(user) {
   };
 }
 
-// src/client/features/message/content-type.ts
-function getContentType(content) {
-  if (!content) return void 0;
-  const keys = Object.keys(content).filter(
-    (k) => content[k] != null && k !== "senderKeyDistributionMessage" && k !== "messageContextInfo"
-  );
-  return keys[0];
+// src/client/features/chat/chat-actions.ts
+function messageRange(last) {
+  if (!last?.length) return void 0;
+  return {
+    lastMessageTimestamp: last[last.length - 1].messageTimestamp,
+    messages: last.map((m) => {
+      if (!m.key.id || !m.key.remoteJid) throw new Error("incomplete message key in range");
+      if (m.key.remoteJid.endsWith("@g.us") && !m.key.fromMe && !m.key.participant)
+        throw new Error("a group message from someone else needs its participant");
+      if (!m.messageTimestamp) throw new Error("missing timestamp in last message list");
+      return {
+        key: {
+          remoteJid: m.key.remoteJid,
+          fromMe: m.key.fromMe ?? false,
+          id: m.key.id,
+          ...m.key.participant && { participant: m.key.participant }
+        },
+        messageTimestamp: m.messageTimestamp
+      };
+    })
+  };
 }
-var FP_WRAPPERS = [
-  "ephemeralMessage",
-  "viewOnceMessage",
-  "viewOnceMessageV2",
-  "viewOnceMessageV2Extension",
-  "documentWithCaptionMessage",
-  "groupMentionedMessage",
-  "botInvokeMessage",
-  "associatedChildMessage",
-  "pollCreationOptionImageMessage",
-  "eventCoverImage",
-  "groupStatusMessage",
-  "groupStatusMessageV2",
-  "groupStatusMentionMessage",
-  "statusAddYours",
-  "statusMentionMessage",
-  "questionMessage",
-  "questionReplyMessage",
-  "spoilerMessage",
-  "lottieStickerMessage",
-  "audioStickerMessage",
-  "limitSharingMessage",
-  "newsletterAdminProfileMessage",
-  "newsletterAdminProfileStatusMessage",
-  "pollCreationMessageV4",
-  "botForwardedMessage",
-  "editedMessage"
+var plan = (collection, index, version, valueObject, operation = "set") => ({
+  collection,
+  mutation: { operation, index: JSON.stringify(index), version, valueObject }
+});
+var mute = (jid, untilMs) => plan("regular_high", ["mute", jid], 2, {
+  muteAction: { muted: untilMs !== null, ...untilMs !== null && { muteEndTimestamp: untilMs } }
+});
+var archive = (jid, archived, last) => plan("regular_low", ["archive", jid], 3, {
+  archiveChatAction: {
+    archived,
+    ...messageRange(last) && { messageRange: messageRange(last) }
+  }
+});
+var markRead = (jid, read, last) => plan("regular_low", ["markChatAsRead", jid], 3, {
+  markChatAsReadAction: { read, ...messageRange(last) && { messageRange: messageRange(last) } }
+});
+var pin = (jid, pinned) => plan("regular_low", ["pin_v1", jid], 5, { pinAction: { pinned } });
+var star = (key, starred) => plan(
+  "regular_low",
+  ["star", key.remoteJid, key.id, key.fromMe ? "1" : "0", key.participant ?? "0"],
+  2,
+  { starAction: { starred } }
+);
+var deleteChat = (jid, last) => plan("regular_high", ["deleteChat", jid, "1"], 6, {
+  deleteChatAction: { ...messageRange(last) && { messageRange: messageRange(last) } }
+});
+var clearChat = (jid, last) => plan("regular_high", ["clearChat", jid, "1", "0"], 6, {
+  clearChatAction: { ...messageRange(last) && { messageRange: messageRange(last) } }
+});
+var deleteMessageForMe = (key, timestamp, deleteMedia2 = false) => plan(
+  "regular_high",
+  ["deleteMessageForMe", key.remoteJid, key.id, key.fromMe ? "1" : "0", "0"],
+  3,
+  {
+    deleteMessageForMeAction: { deleteMedia: deleteMedia2, messageTimestamp: timestamp }
+  }
+);
+var pushName = (name) => plan("critical_block", ["setting_pushName"], 1, { pushNameSetting: { name } });
+var contact = (jid, c) => plan(
+  "critical_unblock_low",
+  ["contact", jid],
+  2,
+  c ? { contactAction: c } : { contactAction: {} },
+  c ? "set" : "remove"
+);
+var CHAT_LIST_TYPES = [
+  "NONE",
+  "UNREAD",
+  "GROUPS",
+  "FAVORITES",
+  "PREDEFINED",
+  "CUSTOM",
+  "COMMUNITY",
+  "SERVER_ASSIGNED",
+  "DRAFTED",
+  "AI_HANDOFF",
+  "CHANNELS",
+  "AI_RESPONDING",
+  "ARCHIVED",
+  "LOCKED",
+  "INVITES",
+  "THIRD_PARTY",
+  "LEAD",
+  "MENTIONS_AND_REPLIES",
+  "REQUESTS",
+  "BUSINESS",
+  "ONE_ON_ONE"
 ];
-function normalizeMessageContent(content) {
-  let c = content ?? void 0;
-  for (let depth = 0; c && depth < 5; depth++) {
-    const wrapper = FP_WRAPPERS.map(
-      (k) => c[k]
-    ).find((w) => w?.message);
-    if (!wrapper) break;
-    c = wrapper.message;
+var normalisePredefinedId = (v) => {
+  if (v === void 0 || v === "") return void 0;
+  const n = typeof v === "string" ? Number(v) : v;
+  if (!Number.isInteger(n)) throw new Error(`label predefinedId must be an integer: ${v}`);
+  return n;
+};
+var addLabel = (l) => {
+  if (l.type !== void 0 && !CHAT_LIST_TYPES.includes(l.type))
+    throw new Error(`unknown label list type: ${l.type}`);
+  if (!l.id) throw new Error("label id cannot be empty");
+  if (!l.name) throw new Error("label name cannot be empty");
+  const predefinedId = normalisePredefinedId(l.predefinedId);
+  return plan("regular", ["label_edit", l.id], 3, {
+    labelEditAction: {
+      name: l.name,
+      ...l.color !== void 0 && { color: l.color },
+      ...predefinedId !== void 0 && { predefinedId },
+      deleted: l.deleted ?? false,
+      ...l.orderIndex !== void 0 && { orderIndex: l.orderIndex },
+      ...l.isActive !== void 0 && { isActive: l.isActive },
+      ...l.type !== void 0 && { type: l.type },
+      ...l.isImmutable !== void 0 && { isImmutable: l.isImmutable },
+      ...l.muteEndTimeMs !== void 0 && { muteEndTimeMs: l.muteEndTimeMs }
+    }
+  });
+};
+var customChatList = (id, name, extra = {}) => addLabel({ ...extra, id, name, type: "CUSTOM", isActive: true });
+var labelChat = (jid, labelId, labeled) => plan("regular", ["label_jid", labelId, jid], 3, { labelAssociationAction: { labeled } });
+function labelChats(changes) {
+  const seen = /* @__PURE__ */ new Set();
+  return changes.map((c) => {
+    if (!c.jid || !c.labelId) throw new Error("a label change needs a chat jid and a label id");
+    const p = labelChat(c.jid, c.labelId, c.labeled);
+    if (seen.has(p.mutation.index))
+      throw new Error(`duplicate label change for chat ${c.jid} and label ${c.labelId}`);
+    seen.add(p.mutation.index);
+    return p;
+  });
+}
+var labelMessage = (jid, labelId, messageId, labeled) => plan("regular", ["label_message", labelId, jid, messageId, "0", "0"], 3, {
+  labelAssociationAction: { labeled }
+});
+var chatEphemeral = (jid, seconds3) => plan("regular", ["ephemeral", jid], 1, {
+  chatEphemeralAction: { ephemeralExpiration: seconds3, ephemeralSettingTimestamp: Date.now() }
+});
+var lockChat = (jid, locked) => plan("regular_high", ["lock_chat", jid], 1, { lockChatAction: { locked } });
+var groupHistoryToggle = (jid, enabled) => plan("regular_low", ["group_history_toggle", jid], 1, {
+  groupHistoryToggleAction: {
+    groupHistoryToggleMode: enabled ? "GROUP_HISTORY_TOGGLE_MODE_ON" : "GROUP_HISTORY_TOGGLE_MODE_OFF"
   }
-  return c;
-}
-function hasFpWrapper(content, key) {
-  let c = content ?? void 0;
-  for (let depth = 0; c && depth < 5; depth++) {
-    if (c[key]?.message) return true;
-    const next = FP_WRAPPERS.map(
-      (k) => c[k]?.message
-    ).find(Boolean);
-    if (!next) break;
-    c = next;
+});
+var favorites = (jids) => plan("regular", ["favorites"], 1, { favoritesAction: { favorites: jids.map((id) => ({ id })) } });
+var disableLinkPreviews = (isPreviewsDisabled) => plan("regular", ["setting_disableLinkPreviews"], 8, {
+  privacySettingDisableLinkPreviewsAction: { isPreviewsDisabled }
+});
+var relayAllCalls = (isEnabled) => plan("regular", ["setting_relayAllCalls"], 8, { privacySettingRelayAllCalls: { isEnabled } });
+var privateProcessing = (enabled) => plan("regular", ["setting_private_processing"], 1, {
+  privateProcessingSettingAction: { privateProcessingStatus: enabled ? "ENABLED" : "DISABLED" }
+});
+var muteStatus = (jid, muted) => plan("regular", ["user_status_mute", jid], 1, { userStatusMuteAction: { muted } });
+var quickReply = (q) => plan("regular", ["quick_reply", q.timestamp ?? String(Math.floor(Date.now() / 1e3))], 2, {
+  quickReplyAction: {
+    shortcut: q.shortcut,
+    message: q.message,
+    keywords: q.keywords ?? [],
+    count: 0,
+    deleted: q.deleted ?? false
   }
-  return false;
+});
+var reorderLabels = (sortedLabelIds) => plan("regular", ["label_reordering"], 1, { labelReorderingAction: { sortedLabelIds } });
+function toOutgoing(p) {
+  return {
+    operation: p.mutation.operation,
+    index: p.mutation.index,
+    version: p.mutation.version,
+    value: encodeProto("SyncActionValue", { timestamp: Date.now(), ...p.mutation.valueObject })
+  };
 }
-var isAudioSticker = (content) => hasFpWrapper(content, "audioStickerMessage");
-var isLottieSticker = (content) => hasFpWrapper(content, "lottieStickerMessage");
-function audioStickerSound(content) {
-  const sticker = normalizeMessageContent(content)?.["stickerMessage"];
-  return sticker?.audioMessage ? { audioMessage: sticker.audioMessage } : void 0;
-}
-function stickerReactionParentKey(content) {
-  const assoc = content?.["messageContextInfo"]?.messageAssociation;
-  if (!assoc || assoc["associationType"] !== "STICKER_ANNOTATION") return void 0;
-  return assoc["parentMessageKey"];
-}
-function nativeFlowReplyId(reply) {
-  const flow = reply?.["nativeFlowResponseMessage"];
-  if (!flow?.paramsJson) return void 0;
-  try {
-    const p = JSON.parse(flow.paramsJson);
-    const id = p.id ?? p.selected_id;
-    return typeof id === "string" && id ? id : void 0;
-  } catch {
-    return void 0;
-  }
-}
-function messageText(content) {
-  const c = normalizeMessageContent(content);
-  if (!c) return void 0;
-  const get = (k) => c[k];
-  return (typeof c["conversation"] === "string" ? c["conversation"] : void 0) ?? get("extendedTextMessage")?.["text"] ?? get("imageMessage")?.["caption"] ?? get("videoMessage")?.["caption"] ?? get("documentMessage")?.["caption"] ?? get("buttonsResponseMessage")?.["selectedButtonId"] ?? get("listResponseMessage")?.["singleSelectReply"]?.selectedRowId ?? get("templateButtonReplyMessage")?.["selectedId"] ?? nativeFlowReplyId(get("interactiveResponseMessage"));
-}
+var statusPrivacy = (audience, jids = [], allowSharing) => {
+  const mode = audience === "contacts" ? "CONTACTS" : audience === "except" ? "DENY_LIST" : "ALLOW_LIST";
+  return plan("regular_high", ["status_privacy"], 7, {
+    statusPrivacy: {
+      mode,
+      modes: [mode],
+      ...audience !== "contacts" && { userJid: jids },
+      ...allowSharing !== void 0 && { shareToFb: false, shareToIg: false }
+    }
+  });
+};
 
 // src/client/features/message/interactive.ts
-var quickReply = (displayText, id) => ({
+var quickReply2 = (displayText, id) => ({
   name: "quick_reply",
   params: { display_text: displayText, id }
 });
@@ -5632,7 +7244,7 @@ function interactive(o) {
 }
 
 // src/client/features/contact/fake-chat.ts
-import { randomBytes as randomBytes3 } from "crypto";
+import { randomBytes as randomBytes5 } from "crypto";
 import { existsSync as existsSync4, mkdirSync as mkdirSync4, readFileSync as readFileSync5, renameSync as renameSync4, writeFileSync as writeFileSync5 } from "fs";
 import { dirname as dirname3 } from "path";
 var MAX_ENTRIES = 5e3;
@@ -5683,7 +7295,7 @@ function getFakeMsg(jid, msg) {
   const inner = typeof msg === "string" ? { conversation: msg } : msg;
   return {
     message: { deviceSentMessage: { destinationJid: jid, message: inner } },
-    opts: { messageId: `FAKE${randomBytes3(8).toString("hex").toUpperCase()}` }
+    opts: { messageId: `FAKE${randomBytes5(8).toString("hex").toUpperCase()}` }
   };
 }
 
@@ -6046,6 +7658,717 @@ var Room = class extends TypedEmitter {
   }
 };
 
+// src/client/features/message/media.ts
+import {
+  createCipheriv as createCipheriv3,
+  createDecipheriv as createDecipheriv5,
+  createHash as createHash4,
+  createHmac as createHmac3,
+  hkdfSync as hkdfSync6,
+  randomBytes as randomBytes6,
+  timingSafeEqual
+} from "crypto";
+var HKDF_INFO = {
+  "md-app-state": "WhatsApp App State Keys",
+  "md-msg-hist": "WhatsApp History Keys",
+  "sticker-pack": "WhatsApp Sticker Pack Keys",
+  "sticker-pack-thumbnail": "WhatsApp Sticker Pack Thumbnail Keys",
+  "group-history": "Group History",
+  image: "WhatsApp Image Keys",
+  video: "WhatsApp Video Keys",
+  audio: "WhatsApp Audio Keys",
+  document: "WhatsApp Document Keys",
+  sticker: "WhatsApp Image Keys"
+};
+var UPLOAD_PATH = {
+  image: "/mms/image",
+  video: "/mms/video",
+  audio: "/mms/audio",
+  document: "/mms/document",
+  sticker: "/mms/image"
+};
+var NEWSLETTER_PATH = {
+  image: "/newsletter/newsletter-image",
+  video: "/newsletter/newsletter-video",
+  audio: "/newsletter/newsletter-audio",
+  document: "/newsletter/newsletter-document",
+  sticker: "/newsletter/newsletter-image"
+};
+var NEWSLETTER_THUMBNAIL_PATH = "/newsletter/newsletter-thumbnail-image";
+var MEDIA_HOST = "mmg.whatsapp.net";
+var ORIGIN = "https://web.whatsapp.com";
+var MAC_LENGTH = 10;
+function mediaKeysForInfo(mediaKey, info) {
+  const okm = Buffer.from(hkdfSync6("sha256", mediaKey, Buffer.alloc(0), info, 112));
+  return { iv: okm.subarray(0, 16), cipherKey: okm.subarray(16, 48), macKey: okm.subarray(48, 80) };
+}
+function mediaKeys(mediaKey, type) {
+  return mediaKeysForInfo(mediaKey, HKDF_INFO[type]);
+}
+function encryptMediaWithLabel(plain, label, mediaKey = randomBytes6(32)) {
+  return encryptMediaWithInfo(plain, `WhatsApp ${label} Keys`, mediaKey);
+}
+function encryptMediaWithInfo(plain, info, mediaKey = randomBytes6(32)) {
+  const { iv, cipherKey, macKey } = mediaKeysForInfo(mediaKey, info);
+  const cipher = createCipheriv3("aes-256-cbc", cipherKey, iv);
+  const body = Buffer.concat([cipher.update(plain), cipher.final()]);
+  const mac = createHmac3("sha256", macKey).update(iv).update(body).digest().subarray(0, MAC_LENGTH);
+  const encrypted = Buffer.concat([body, mac]);
+  return {
+    mediaKey,
+    encrypted,
+    fileSha256: createHash4("sha256").update(plain).digest(),
+    fileEncSha256: createHash4("sha256").update(encrypted).digest(),
+    fileLength: plain.length
+  };
+}
+function encryptMedia(plain, type, mediaKey = randomBytes6(32)) {
+  return encryptMediaWithInfo(plain, HKDF_INFO[type], mediaKey);
+}
+function rawMedia(plain) {
+  const sha = createHash4("sha256").update(plain).digest();
+  return {
+    mediaKey: Buffer.alloc(0),
+    encrypted: Buffer.from(plain),
+    fileSha256: sha,
+    fileEncSha256: sha,
+    fileLength: plain.length
+  };
+}
+function stripMediaKeys(message) {
+  for (const body of Object.values(message)) {
+    if (body && typeof body === "object") {
+      const b = body;
+      delete b["mediaKey"];
+      delete b["fileEncSha256"];
+      delete b["mediaKeyTimestamp"];
+    }
+  }
+}
+var MediaVerificationError = class extends Error {
+};
+function decryptMedia(encrypted, mediaKey, type, expect = {}) {
+  if (expect.unencrypted) {
+    const hash = expect.fileSha256 ?? expect.fileEncSha256;
+    if (!hash)
+      throw new Error("unencrypted media needs fileSha256 or fileEncSha256 to verify against");
+    const plain2 = Buffer.from(encrypted);
+    if (!timingSafeEqualSafe(createHash4("sha256").update(plain2).digest(), hash))
+      throw new MediaVerificationError("media hash mismatch");
+    return plain2;
+  }
+  if (mediaKey.length !== 32) throw new Error("mediaKey must be 32 bytes");
+  if (encrypted.length <= MAC_LENGTH) throw new Error("media payload too short");
+  if (expect.fileEncSha256 && !timingSafeEqualSafe(createHash4("sha256").update(encrypted).digest(), expect.fileEncSha256)) {
+    throw new MediaVerificationError("encrypted media hash mismatch");
+  }
+  const { iv, cipherKey, macKey } = mediaKeys(mediaKey, type);
+  const body = Buffer.from(encrypted.subarray(0, encrypted.length - MAC_LENGTH));
+  const mac = Buffer.from(encrypted.subarray(encrypted.length - MAC_LENGTH));
+  const expectedMac = createHmac3("sha256", macKey).update(iv).update(body).digest().subarray(0, MAC_LENGTH);
+  if (!timingSafeEqualSafe(expectedMac, mac)) throw new MediaVerificationError("media MAC mismatch");
+  const d = createDecipheriv5("aes-256-cbc", cipherKey, iv);
+  const plain = Buffer.concat([d.update(body), d.final()]);
+  if (expect.fileSha256 && !timingSafeEqualSafe(createHash4("sha256").update(plain).digest(), expect.fileSha256)) {
+    throw new MediaVerificationError("media hash mismatch");
+  }
+  return plain;
+}
+var sameSha256 = (a, b) => !!a && !!b && a.length === 32 && b.length === 32 && timingSafeEqual(a, b);
+var timingSafeEqualSafe = (a, b) => a.length === b.length && timingSafeEqual(a, b);
+var mediaConnRequest = () => ({
+  tag: "iq",
+  attrs: { type: "set", xmlns: "w:m", to: "s.whatsapp.net" },
+  content: [{ tag: "media_conn", attrs: {} }]
+});
+function parseMediaConn(res, now = Date.now()) {
+  const mc = Array.isArray(res.content) ? res.content.find((c) => c.tag === "media_conn") : void 0;
+  if (!mc) throw new Error("no media_conn in response");
+  const hosts = (Array.isArray(mc.content) ? mc.content : []).filter((c) => c.tag === "host").map((c) => c.attrs["hostname"]);
+  return { hosts, auth: mc.attrs["auth"] ?? "", ttl: Number(mc.attrs["ttl"] ?? 0), fetchedAt: now };
+}
+var uploadToken = (hash) => Buffer.from(hash).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+var pollOptionHash2 = (name, imageSha256) => createHash4("sha256").update(
+  createHash4("sha256").update(name, "utf8").digest("hex") + Buffer.from(imageSha256).toString("base64"),
+  "utf8"
+).digest("hex");
+async function uploadMedia(conn, type, media, fetchImpl = fetch, channel = false, pathOverride, extraQuery) {
+  const token = uploadToken(media.fileEncSha256);
+  const query = extraQuery ? "&" + Object.entries(extraQuery).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&") : "";
+  let lastError;
+  for (const host of conn.hosts) {
+    const url = `https://${host}${pathOverride ?? (channel ? NEWSLETTER_PATH[type] : UPLOAD_PATH[type])}/${token}?auth=${encodeURIComponent(conn.auth)}&token=${token}${query}`;
+    try {
+      const res = await fetchImpl(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream", Origin: ORIGIN },
+        body: new Uint8Array(media.encrypted)
+      });
+      const json = await res.json().catch(() => void 0);
+      if (json?.url && json.direct_path) {
+        const t = json.thumbnail_info;
+        return {
+          url: json.url,
+          directPath: json.direct_path,
+          ...json.handle && { handle: json.handle },
+          ...t?.thumbnail_direct_path && t.thumbnail_sha256 && {
+            thumbnail: {
+              directPath: t.thumbnail_direct_path,
+              sha256: Buffer.from(t.thumbnail_sha256, "base64")
+            }
+          }
+        };
+      }
+      lastError = new Error(
+        `upload to ${host} failed (HTTP ${res.status}): ${JSON.stringify(json)}`
+      );
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw new Error("media upload failed on all hosts", { cause: lastError });
+}
+async function deleteMedia(conn, type, directPath, fileEncSha256, handle, fetchImpl = fetch) {
+  const path = directPath.split("?")[0];
+  if (!path.startsWith("/") || path.startsWith("//") || /[\\@\s]|\.\.|[\u0000-\u001f]/.test(path))
+    throw new Error("unsafe media directPath");
+  if (fileEncSha256.length !== 32) throw new Error("fileEncSha256 must be a 32 byte sha256");
+  const token = uploadToken(fileEncSha256);
+  const dMd = Buffer.from(path, "utf8").toString("base64url");
+  let lastError;
+  for (const host of conn.hosts) {
+    const url = `https://${host}${UPLOAD_PATH[type]}/${token}?token=${token}&d_md=${dMd}&auth=${encodeURIComponent(conn.auth)}${handle ? `&e_handle=${encodeURIComponent(handle)}` : ""}`;
+    try {
+      const res = await fetchImpl(url, { method: "DELETE", headers: { Origin: ORIGIN } });
+      if (res.ok) return;
+      lastError = new Error(`delete on ${host} failed (HTTP ${res.status})`);
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw new Error("media delete failed on all hosts", { cause: lastError });
+}
+var MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
+function safeMediaUrls(ref, extraHosts = []) {
+  const urls = [];
+  const hosts = [MEDIA_HOST, ...extraHosts];
+  const dp = ref.directPath;
+  if (dp !== void 0) {
+    if (!dp.startsWith("/") || dp.startsWith("//") || /[\\@\s]|\.\.|[\u0000-\u001f]/.test(dp))
+      throw new Error("unsafe media directPath");
+    for (const host of hosts) {
+      const u = new URL(dp, `https://${host}`);
+      if (u.hostname !== host || u.protocol !== "https:" || u.username || u.password || u.port)
+        throw new Error("unsafe media directPath");
+      urls.push(u.toString());
+    }
+  }
+  if (ref.url) {
+    try {
+      const u = new URL(ref.url);
+      const okHost = u.hostname === MEDIA_HOST || u.hostname.endsWith(".whatsapp.net") || hosts.includes(u.hostname);
+      if (u.protocol === "https:" && okHost && !u.username && !u.password && !u.port)
+        urls.push(u.toString());
+    } catch {
+    }
+  }
+  return urls;
+}
+async function readCapped(res, limit) {
+  const declared = Number(res.headers.get("content-length"));
+  if (declared > limit) throw new Error(`media too large (${declared} > ${limit} bytes)`);
+  if (!res.body) return new Uint8Array(await res.arrayBuffer());
+  const chunks = [];
+  let total = 0;
+  const reader = res.body.getReader();
+  for (; ; ) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > limit) {
+      await reader.cancel();
+      throw new Error(`media too large (> ${limit} bytes)`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
+}
+var RetryableHttpError = class extends Error {
+  constructor(status, retryAfterSec) {
+    super(`download failed: HTTP ${status}`);
+    this.status = status;
+    this.retryAfterSec = retryAfterSec;
+  }
+  status;
+  retryAfterSec;
+};
+var sleep = (ms) => new Promise((resolve2) => setTimeout(resolve2, ms));
+async function downloadMedia(ref, type, fetchImpl = fetch, extraHosts = []) {
+  if (ref.reupload && ref.unencrypted)
+    throw new Error("a re-uploaded media blob is always encrypted, it cannot also be unencrypted");
+  const urls = safeMediaUrls(ref, extraHosts);
+  if (!urls.length)
+    throw new Error("media message has neither a usable directPath nor a WhatsApp https url");
+  const skipEncHash = !!ref.reupload && ref.fileSha256?.length === 32;
+  const limit = Math.min(
+    MAX_DOWNLOAD_BYTES,
+    ref.fileLength !== void 0 ? ref.fileLength + 16 + MAC_LENGTH : MAX_DOWNLOAD_BYTES
+  );
+  const MAX_ATTEMPTS_PER_URL = 3;
+  let lastError;
+  for (const url of [...new Set(urls)]) {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS_PER_URL; attempt++) {
+      try {
+        const res = await fetchImpl(url, { headers: { Origin: ORIGIN }, redirect: "error" });
+        if (!res.ok) {
+          if (res.status === 429 || res.status >= 500) {
+            const retryAfter = Number(res.headers.get("retry-after"));
+            throw new RetryableHttpError(
+              res.status,
+              Number.isFinite(retryAfter) ? retryAfter : void 0
+            );
+          }
+          throw new Error(`download failed: HTTP ${res.status}`);
+        }
+        return decryptMedia(await readCapped(res, limit), ref.mediaKey, type, {
+          ...ref.fileSha256 && { fileSha256: ref.fileSha256 },
+          ...ref.fileEncSha256 && !skipEncHash && { fileEncSha256: ref.fileEncSha256 },
+          ...ref.unencrypted && { unencrypted: true }
+        });
+      } catch (e) {
+        if (e instanceof MediaVerificationError) throw e;
+        lastError = e;
+        const retryable = e instanceof RetryableHttpError || e instanceof TypeError;
+        if (!retryable || attempt === MAX_ATTEMPTS_PER_URL) break;
+        const retryAfterMs = e instanceof RetryableHttpError && e.retryAfterSec ? e.retryAfterSec * 1e3 : 0;
+        await sleep(Math.max(retryAfterMs, 300 * 2 ** (attempt - 1)));
+      }
+    }
+  }
+  throw new Error("media download failed", { cause: lastError });
+}
+var DEFAULT_MIME = {
+  image: "image/jpeg",
+  video: "video/mp4",
+  audio: "audio/ogg; codecs=opus",
+  document: "application/octet-stream",
+  sticker: "image/webp"
+};
+function mediaMessage(type, media, uploaded, o = {}, nowSeconds = Math.floor(Date.now() / 1e3)) {
+  const common = {
+    url: uploaded.url,
+    directPath: uploaded.directPath,
+    mediaKey: media.mediaKey,
+    fileEncSha256: media.fileEncSha256,
+    fileSha256: media.fileSha256,
+    fileLength: media.fileLength,
+    mediaKeyTimestamp: nowSeconds,
+    mimetype: o.mimetype ?? DEFAULT_MIME[type]
+  };
+  const dims = { ...o.width && { width: o.width }, ...o.height && { height: o.height } };
+  const thumb = o.jpegThumbnail ? { jpegThumbnail: o.jpegThumbnail } : {};
+  switch (type) {
+    case "image":
+      return {
+        message: {
+          imageMessage: { ...common, ...dims, ...thumb, ...o.caption && { caption: o.caption } }
+        },
+        mediaType: "image"
+      };
+    case "video":
+      return {
+        message: {
+          videoMessage: {
+            ...common,
+            ...dims,
+            ...thumb,
+            ...o.seconds !== void 0 && { seconds: o.seconds },
+            ...o.gifPlayback && { gifPlayback: true },
+            ...o.caption && { caption: o.caption }
+          }
+        },
+        mediaType: o.gifPlayback ? "gif" : "video"
+      };
+    case "audio":
+      return {
+        message: {
+          audioMessage: {
+            ...common,
+            ...o.seconds !== void 0 && { seconds: o.seconds },
+            ...o.ptt && { ptt: true },
+            ...o.waveform && { waveform: o.waveform }
+          }
+        },
+        mediaType: o.ptt ? "ptt" : "audio"
+      };
+    case "document":
+      return {
+        message: {
+          documentMessage: {
+            ...common,
+            ...thumb,
+            fileName: o.fileName ?? "file",
+            title: o.fileName ?? "file",
+            ...o.caption && { caption: o.caption }
+          }
+        },
+        mediaType: "document"
+      };
+    case "sticker":
+      return { message: { stickerMessage: { ...common, ...dims } }, mediaType: "sticker" };
+  }
+}
+var REUPLOAD_MARKER = "_velowaReupload";
+function markReuploaded(message, directPath, url) {
+  const isObj = (v) => typeof v === "object" && v !== null && !(v instanceof Uint8Array);
+  const patch = (c, depth) => {
+    const field = Object.keys(c).find((k) => isObj(c[k]) && "mediaKey" in c[k]);
+    if (field)
+      return { ...c, [field]: { ...c[field], directPath, url, [REUPLOAD_MARKER]: true } };
+    if (depth >= 5) return void 0;
+    for (const k of Object.keys(c)) {
+      const inner = isObj(c[k]) ? c[k]["message"] : void 0;
+      if (!isObj(inner)) continue;
+      const patched = patch(inner, depth + 1);
+      if (patched) return { ...c, [k]: { ...c[k], message: patched } };
+    }
+    return void 0;
+  };
+  return patch(message, 0);
+}
+var isUploadableMedia = (t) => t === "image" || t === "video" || t === "audio" || t === "document" || t === "sticker";
+function mediaOf(message) {
+  const inner = normalizeMessageContent(message) ?? message;
+  const map = [
+    ["imageMessage", "image"],
+    ["videoMessage", "video"],
+    ["audioMessage", "audio"],
+    ["documentMessage", "document"],
+    ["stickerMessage", "sticker"],
+    // Download-only: a group's shared history is never uploaded by us, so it has no upload path.
+    ["messageHistoryBundle", "group-history"]
+  ];
+  for (const [field, type] of map) {
+    const m = inner[field];
+    if (m?.["mediaKey"]) {
+      const b = (x) => typeof x === "string" ? new Uint8Array(Buffer.from(x, "base64")) : x instanceof Uint8Array ? x : void 0;
+      return {
+        type,
+        ref: {
+          url: m["url"],
+          directPath: m["directPath"],
+          ...m["fileLength"] !== void 0 && { fileLength: Number(m["fileLength"]) },
+          // An unencrypted upload announces one sha256 twice. A mediaKey that came along cannot
+          // authenticate such a blob (there is no MAC), so decrypting it would always fail; the
+          // plaintext hash the sender committed to inside the E2EE payload still verifies it. The
+          // key stays in the ref on purpose: the media-retry path derives its request from it.
+          ...sameSha256(b(m["fileSha256"]), b(m["fileEncSha256"])) && { unencrypted: true },
+          mediaKey: b(m["mediaKey"]),
+          // Set by `markReuploaded`. An unencrypted blob has no MAC to fall back on, so it never gets it.
+          ...m[REUPLOAD_MARKER] === true && !sameSha256(b(m["fileSha256"]), b(m["fileEncSha256"])) && { reupload: true },
+          ...b(m["fileSha256"]) && { fileSha256: b(m["fileSha256"]) },
+          ...b(m["fileEncSha256"]) && { fileEncSha256: b(m["fileEncSha256"]) }
+        }
+      };
+    }
+  }
+  return void 0;
+}
+function thumbnailOf(message) {
+  const b = (x) => typeof x === "string" ? new Uint8Array(Buffer.from(x, "base64")) : x instanceof Uint8Array ? x : void 0;
+  for (const body of Object.values(message)) {
+    const m = body;
+    const directPath = m?.["thumbnailDirectPath"];
+    if (typeof directPath !== "string") continue;
+    const encSha256 = b(m["thumbnailEncSha256"]);
+    if (encSha256 && sameSha256(b(m["thumbnailSha256"]), encSha256))
+      return {
+        directPath,
+        mediaKey: new Uint8Array(0),
+        unencrypted: true,
+        fileSha256: b(m["thumbnailSha256"]),
+        fileEncSha256: encSha256
+      };
+    if (!encSha256)
+      return {
+        directPath,
+        mediaKey: new Uint8Array(0),
+        unencrypted: true,
+        ...b(m["thumbnailSha256"]) && { fileSha256: b(m["thumbnailSha256"]) }
+      };
+    const mediaKey = b(m["mediaKey"]);
+    if (!mediaKey || mediaKey.length !== 32)
+      throw new Error("thumbnail claims encryption (thumbnailEncSha256) but has no valid mediaKey");
+    return {
+      directPath,
+      mediaKey,
+      fileEncSha256: encSha256,
+      ...b(m["thumbnailSha256"]) && { fileSha256: b(m["thumbnailSha256"]) }
+    };
+  }
+  return void 0;
+}
+async function fetchStickerPack(packId, fetchImpl = fetch) {
+  const url = `https://static.whatsapp.net/sticker?lottie=1&cat=sticker_pack_data&id=${encodeURIComponent(packId)}&lg=en`;
+  const res = await fetchImpl(url, { headers: { Origin: ORIGIN } });
+  if (!res.ok) throw new Error(`sticker pack lookup failed: HTTP ${res.status}`);
+  const packs = await res.json();
+  const pack = packs[0];
+  if (!pack) throw new Error(`no sticker pack found for id ${packId}`);
+  const b642 = (x) => x ? new Uint8Array(Buffer.from(x, "base64")) : void 0;
+  return {
+    packId: pack["sticker-pack-id"] ?? packId,
+    name: pack.name ?? "",
+    publisher: pack.publisher ?? "",
+    description: pack.description ?? "",
+    animated: !!pack.animated,
+    ...pack["tray-image-id"] && { trayImageId: pack["tray-image-id"] },
+    stickers: (pack.stickers ?? []).map((s) => ({
+      ...s["direct-path"] && { directPath: s["direct-path"] },
+      ...s.url && { url: s.url },
+      ...b642(s["media-key"]) && { mediaKey: b642(s["media-key"]) },
+      ...b642(s["enc-file-hash"]) && { fileEncSha256: b642(s["enc-file-hash"]) },
+      ...b642(s["file-hash"]) && { fileSha256: b642(s["file-hash"]) },
+      ...s["file-size"] !== void 0 && { fileSize: s["file-size"] },
+      ...s.mimetype && { mimetype: s.mimetype },
+      ...s.width !== void 0 && { width: s.width },
+      ...s.height !== void 0 && { height: s.height },
+      emojis: s.emojis ?? [],
+      ...s["accessibility-text"] && { accessibilityText: s["accessibility-text"] },
+      ...s.handle && { handle: s.handle }
+    }))
+  };
+}
+
+// src/client/features/group/group-history.ts
+var MAX_GROUP_HISTORY_BYTES = 32 * 1024 * 1024;
+var MAX_GROUP_HISTORY_MESSAGES = 1e3;
+var CLOCK_SKEW_SECONDS = 300;
+var NOT_SHAREABLE = [
+  "protocolMessage",
+  "senderKeyDistributionMessage",
+  "fastRatchetKeySenderKeyDistributionMessage",
+  "messageHistoryBundle",
+  "messageHistoryNotice",
+  "peerDataOperationRequestMessage"
+];
+var GroupHistoryRejectedError = class extends Error {
+  constructor(reason, detail, options) {
+    super(
+      detail ? `group history rejected (${reason}): ${detail}` : `group history rejected (${reason})`,
+      options
+    );
+    this.reason = reason;
+    this.name = "GroupHistoryRejectedError";
+  }
+  reason;
+};
+var num = (v) => {
+  if (v === void 0 || v === null || v === "") return void 0;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : void 0;
+};
+var seconds2 = (v) => {
+  const n = num(v);
+  return n !== void 0 && n > 1e11 ? Math.floor(n / 1e3) : n;
+};
+var bytesLength = (v) => typeof v === "string" ? Buffer.from(v, "base64").length : v instanceof Uint8Array ? v.length : 0;
+var asText = (v) => typeof v === "string" && v ? v : void 0;
+function parseGroupHistoryBundle(message, ctx) {
+  if (!isJidGroup(ctx.group)) throw new GroupHistoryRejectedError("not_group");
+  const inner = normalizeMessageContent(message) ?? message;
+  const b = inner["messageHistoryBundle"];
+  if (!b) throw new GroupHistoryRejectedError("malformed", "no messageHistoryBundle");
+  if (b["mimetype"] !== "application/protobuf")
+    throw new GroupHistoryRejectedError("malformed", "mimetype");
+  if (num(b["mediaKeyTimestamp"]) === void 0)
+    throw new GroupHistoryRejectedError("malformed", "mediaKeyTimestamp");
+  if (bytesLength(b["fileSha256"]) !== 32 || bytesLength(b["fileEncSha256"]) !== 32 || bytesLength(b["mediaKey"]) !== 32)
+    throw new GroupHistoryRejectedError("bad_hash");
+  const m = b["messageHistoryMetadata"];
+  const receivers = Array.isArray(m?.["historyReceivers"]) ? m["historyReceivers"].filter((x) => typeof x === "string") : [];
+  const window2 = seconds2(m?.["oldestMessageTimestampInWindow"]);
+  const count = num(m?.["messageCount"]);
+  if (!receivers.length || !window2 || window2 <= 0 || !count || count <= 0)
+    throw new GroupHistoryRejectedError("bad_metadata");
+  const mine = new Set(ctx.me.map(jidNormalizedUser).filter(Boolean));
+  if (!receivers.some((r) => mine.has(jidNormalizedUser(r))))
+    throw new GroupHistoryRejectedError("not_a_receiver");
+  const resolved = mediaOf({ messageHistoryBundle: b });
+  if (!resolved || resolved.ref.unencrypted) throw new GroupHistoryRejectedError("bad_hash");
+  const bundleOldest = seconds2(m?.["oldestMessageTimestampInBundle"]);
+  return {
+    // The bundle announces no length; bound the download ourselves.
+    ref: { ...resolved.ref, fileLength: MAX_GROUP_HISTORY_BYTES },
+    metadata: {
+      historyReceivers: receivers,
+      nonHistoryReceivers: Array.isArray(m?.["nonHistoryReceivers"]) ? m["nonHistoryReceivers"].filter((x) => typeof x === "string") : [],
+      oldestMessageTimestampInWindow: window2,
+      ...bundleOldest !== void 0 && bundleOldest > 0 && { oldestMessageTimestampInBundle: bundleOldest },
+      messageCount: count
+    }
+  };
+}
+function findParticipant(group, jid) {
+  const who = jidNormalizedUser(jid);
+  if (!who) return void 0;
+  return group.participants.find(
+    (x) => [x.id, x.phoneNumber, x.lid].some((j) => j && jidNormalizedUser(j) === who)
+  );
+}
+function checkGroupHistorySender(group, sender) {
+  const who = jidNormalizedUser(sender);
+  const p = findParticipant(group, sender);
+  if (!who || !p) throw new GroupHistoryRejectedError("sender_not_member");
+  if (p.admin) return;
+  if (group.shareHistoryMode !== "all_member_share" && group.shareHistoryMode !== "all_member_share_toggle_on")
+    throw new GroupHistoryRejectedError("sender_not_allowed");
+}
+function decodeGroupHistory(plain) {
+  try {
+    const T = protoType("GroupHistory");
+    return T.toObject(T.decode(plain), { longs: String, bytes: String, enums: String });
+  } catch (e) {
+    throw new GroupHistoryRejectedError("protobuf_parse_failed", void 0, { cause: e });
+  }
+}
+function validateGroupHistory(history, o) {
+  const skipped = [];
+  const seen = /* @__PURE__ */ new Set();
+  const limit = Math.min(o.metadata.messageCount, MAX_GROUP_HISTORY_MESSAGES);
+  const newest = (o.bundleTimestamp ?? Math.floor(Date.now() / 1e3)) + CLOCK_SKEW_SECONDS;
+  const windowStart = o.metadata.oldestMessageTimestampInWindow;
+  const bundleStart = o.metadata.oldestMessageTimestampInBundle ?? windowStart;
+  const accept = (w, oldest) => {
+    const id = asText(w?.["key"]?.["id"]);
+    const skip = (reason) => {
+      skipped.push({ ...id && { id }, reason });
+      return void 0;
+    };
+    const key = w?.["key"];
+    if (!key || key["remoteJid"] !== o.group) return skip("invalid_jid");
+    if (!id || !/^[0-9a-fA-F]+$/.test(id)) return skip("non_hex_id");
+    const participant = key["fromMe"] === true ? o.sender : asText(key["participant"]);
+    if (!participant) return skip("missing_participant");
+    const ts = num(w["messageTimestamp"]);
+    if (ts !== void 0 && ts > newest) return skip("timestamp_after_bundle");
+    if (ts !== void 0 && oldest !== void 0 && ts < oldest) return skip("timestamp_too_old");
+    const content = w["message"];
+    if (content) {
+      const flat = normalizeMessageContent(content) ?? content;
+      if (NOT_SHAREABLE.some((k) => content[k] != null || flat[k] != null))
+        return skip("not_shareable");
+    }
+    if (seen.has(id)) return skip("duplicate");
+    seen.add(id);
+    return {
+      ...w,
+      key: { ...key, fromMe: false, participant },
+      attestedBy: o.sender,
+      authorIsMember: !!o.members && !!findParticipant(o.members, participant)
+    };
+  };
+  const messages = [];
+  for (const w of history["messages"] ?? []) {
+    if (messages.length >= limit) {
+      skipped.push({
+        ...asText(w?.["key"]?.["id"]) && { id: w["key"]["id"] },
+        reason: "max_limit_reached"
+      });
+      continue;
+    }
+    const m = accept(w, windowStart);
+    if (m) messages.push(m);
+  }
+  const pinned = [];
+  for (const w of history["outOfWindowPinnedMessages"] ?? []) {
+    if (pinned.length >= MAX_GROUP_HISTORY_MESSAGES) {
+      skipped.push({ reason: "max_limit_reached" });
+      continue;
+    }
+    const m = accept(w, bundleStart);
+    if (m) pinned.push(m);
+  }
+  const parents = new Set([...messages, ...pinned].map((m) => m.key.id));
+  const associated = [];
+  for (const l of history["uncountedAssociatedMessageLists"] ?? []) {
+    const parent = l["parentMessage"];
+    const children3 = l["messages"] ?? [];
+    if (!parent?.["id"] || !parents.has(parent["id"]) || parent["remoteJid"] && parent["remoteJid"] !== o.group) {
+      for (const c of children3)
+        skipped.push({
+          ...asText(c?.["key"]?.["id"]) && { id: c["key"]["id"] },
+          reason: "orphan_parent_not_in_bundle"
+        });
+      continue;
+    }
+    const kept = children3.flatMap((c) => accept(c, void 0) ?? []);
+    if (kept.length)
+      associated.push({
+        parent: {
+          id: parent["id"],
+          ...asText(parent["remoteJid"]) && { remoteJid: parent["remoteJid"] },
+          ...asText(parent["participant"]) && { participant: parent["participant"] }
+        },
+        ...asText(l["associationType"]) && { associationType: l["associationType"] },
+        messages: kept
+      });
+  }
+  const comments = [];
+  for (const w of history["commentMessages"] ?? []) {
+    if (comments.length >= MAX_GROUP_HISTORY_MESSAGES) {
+      skipped.push({ reason: "max_limit_reached" });
+      continue;
+    }
+    const target = w?.["message"]?.["commentMessage"]?.["targetMessageKey"];
+    if (!target?.["id"] || !parents.has(target["id"])) {
+      skipped.push({
+        ...asText(w?.["key"]?.["id"]) && { id: w["key"]["id"] },
+        reason: "invalid_comment"
+      });
+      continue;
+    }
+    const m = accept(w, void 0);
+    if (m) comments.push(m);
+  }
+  return { messages, associated, comments, pinned, skipped };
+}
+async function loadGroupHistory(input2, deps) {
+  const { ref, metadata } = parseGroupHistoryBundle(input2.message, {
+    group: input2.group,
+    me: input2.me
+  });
+  let members;
+  try {
+    members = await deps.group(input2.group);
+  } catch (e) {
+    throw new GroupHistoryRejectedError("sender_not_member", "group members could not be read", {
+      cause: e
+    });
+  }
+  checkGroupHistorySender(members, input2.sender);
+  let plain;
+  try {
+    plain = await (deps.download ?? downloadMedia)(ref, "group-history");
+  } catch (e) {
+    throw new GroupHistoryRejectedError("download_failed", e.message, { cause: e });
+  }
+  const checked = validateGroupHistory(decodeGroupHistory(plain), {
+    group: input2.group,
+    sender: input2.sender,
+    members,
+    ...input2.timestamp !== void 0 && { bundleTimestamp: input2.timestamp },
+    metadata
+  });
+  return {
+    group: input2.group,
+    sender: input2.sender,
+    bundleId: input2.bundleId,
+    metadata,
+    ...checked
+  };
+}
+
 // src/client/features/message/buttons.ts
 var quality = { tag: "quality_control", attrs: { source_type: "third_party" } };
 var bizAttrs = (now) => ({
@@ -6231,7 +8554,7 @@ function parseButtonReply(message) {
 }
 
 // src/client/features/message/rich-response.ts
-import { randomBytes as randomBytes4, randomUUID as randomUUID2 } from "crypto";
+import { randomBytes as randomBytes7, randomUUID as randomUUID2 } from "crypto";
 var KEYWORDS = new Set(
   "break case catch continue debugger default delete do else finally for function if in instanceof new return switch this throw try typeof var void while with true false null undefined NaN Infinity class const let super extends export import yield static constructor of async await get set implements interface package private protected public enum throws transient".split(
     " "
@@ -6297,7 +8620,7 @@ var widget = (title, labels, toast) => ({
       label,
       state: "PENDING",
       kind: "OTHER",
-      tool_call_id: randomBytes4(8).toString("hex"),
+      tool_call_id: randomBytes7(8).toString("hex"),
       toast: { label: toast, __typename: "GenAI3PExtWidgetToast" },
       __typename: "GenAI3PExtWidgetCTA"
     })),
@@ -6404,7 +8727,7 @@ function richResponse(o) {
       messageContextInfo: {
         deviceListMetadata: {},
         deviceListMetadataVersion: 2,
-        messageSecret: randomBytes4(32)
+        messageSecret: randomBytes7(32)
       },
       botForwardedMessage: {
         message: {
@@ -6427,7 +8750,7 @@ function richResponse(o) {
 }
 
 // src/client/features/report/report.ts
-import { hkdfSync as hkdfSync3 } from "crypto";
+import { hkdfSync as hkdfSync7, randomBytes as randomBytes8 } from "crypto";
 var REPORT_FLOWS = {
   /** Report from the open chat. */
   chat: "chat",
@@ -6454,6 +8777,132 @@ var REPORT_FLOWS = {
   /** Report from the media viewer. */
   mediaViewer: "media_viewer"
 };
+var REPORT_FLOW_SURFACES = {
+  /** Chat / 1:1 */
+  chat: [
+    "chat",
+    "message_menu",
+    "overflow_menu",
+    "overflow_menu_report",
+    "overflow_menu_block",
+    "block_dialog",
+    "block_header_chat",
+    "chat_list_block",
+    "chat_list_context_menu_block",
+    "chat_list_noinsub_block",
+    "chat_list_swipe_delete_block_upsell",
+    "chat_list_swipe_delete_report_upsell",
+    "triggered_block",
+    "notification_block",
+    "missed_call_notification_block",
+    "feedback_not_interested_block",
+    "user_controls_stop_block",
+    "media_viewer",
+    "view_once_viewer",
+    "account_info",
+    "account_info_block",
+    "account_info_report",
+    "account_info_report_as_guest_user",
+    "album_media_menu_report",
+    "iab_menu_report",
+    "extension_menu_report",
+    "comment_actions_bottom_sheet",
+    "payment_transaction_report"
+  ],
+  /** 1:1 spam banners */
+  spamBanner: [
+    "1_1_spam_banner_block",
+    "1_1_spam_banner_report",
+    "1_1_old_spam_banner_block",
+    "one_to_one_spam_banner_block_server_flagged_suspicious",
+    "user_initiated_chat_suspicious_banner_block",
+    "user_initiated_chat_suspicious_banner_safety_tools_block",
+    "user_initiated_chat_suspicious_banner_safety_tools_report",
+    "dependant_chat_request_banner_decline_report_upsell",
+    "dependant_unknown_conversation_trust_signals_block"
+  ],
+  /** FMX safety cards */
+  fmxCard: [
+    "chat_fmx_card_block",
+    "chat_fmx_card_block_suspicious",
+    "chat_fmx_card_block_server_flagged_suspicious",
+    "chat_fmx_card_report_as_guest_user",
+    "chat_fmx_card_safety_tools_block",
+    "chat_fmx_card_safety_tools_block_suspicious",
+    "chat_fmx_card_safety_tools_report",
+    "chat_fmx_card_safety_tools_report_suspicious",
+    "user_initiated_chat_fmx_card_safety_tools_block",
+    "user_initiated_chat_fmx_card_safety_tools_report",
+    "trust_question_bottomsheet_block_server_flagged_suspicious"
+  ],
+  /** On-device scam alerts */
+  scamAlert: [
+    "odml_scam_alert_blocked_composer_block",
+    "odml_scam_alert_bottom_sheet_block",
+    "odml_scam_alert_bottom_sheet_trust",
+    "odml_scam_alert_fmx_card_block",
+    "odml_scam_alert_fmx_card_trust",
+    "odml_scam_alert_suspicious_banner_block",
+    "odml_scam_alert_suspicious_banner_trust"
+  ],
+  /** Group / community */
+  group: [
+    "group_info",
+    "group_info_report",
+    "group_info_leave_report_upsell",
+    "group_spam_banner_exit",
+    "group_spam_banner_exit_group_history",
+    "group_spam_banner_report",
+    "left_group_spam_banner_report",
+    "group_safety_check_bottom_sheet",
+    "group_fmx_card_leave",
+    "group_fmx_card_leave_non_suspicious",
+    "group_chatlist_leave_report_upsell",
+    "group_chatlist_swipe_leave_report_upsell",
+    "group_overflow_menu_leave_report_upsell",
+    "community_home",
+    "community_announcement_group_suspicious_banner_exit_dialog",
+    "community_home_suspicious_banner_exit_dialog",
+    "overflow_menu_community_report"
+  ],
+  /** Calls */
+  call: [
+    "call_log",
+    "call_log_block",
+    "call_detail_overflow_report",
+    "call_detail_safety_tools_block",
+    "call_detail_safety_tools_report",
+    "call_spam_dialog_block",
+    "call_spam_dialog_report",
+    "guest_call_report",
+    "guest_call_participant_report"
+  ],
+  /** Channels / status / events */
+  channel: [
+    "newsletter_info_report",
+    "newsletter_question_response_report",
+    "channel_status_report",
+    "status_post_report",
+    "status_question_answer",
+    "wamo_channel_report",
+    "event_home_report",
+    "event_info_report"
+  ],
+  /** Business (Coexistence) */
+  business: [
+    "biz_account_info_block",
+    "biz_block_header_chat",
+    "biz_block_list",
+    "biz_call_log_block",
+    "biz_overflow_menu_block",
+    "biz_spam_banner_block",
+    "ent_client",
+    "frx"
+  ]
+};
+var ALL_REPORT_FLOWS = new Set(
+  Object.values(REPORT_FLOW_SURFACES).flat()
+);
 var REJECTED_FLOWS = /* @__PURE__ */ new Set([
   "account_info",
   "account_info_report_as_guest_user",
@@ -6496,44 +8945,46 @@ var MEDIA_TYPES = [
 var normalize = (jid) => jid.replace(/:\d+@/, "@");
 function reportedMessageNode(m, kind) {
   const plain = encodeProto("Message", m.message);
-  const secret = m.message["messageContextInfo"]?.messageSecret;
+  const rawSecret = m.message["messageContextInfo"]?.messageSecret;
+  const secret = typeof rawSecret === "string" ? Buffer.from(rawSecret, "base64") : rawSecret;
   const content = reportableContent(plain);
-  const evidence = [];
-  if (!m.fromMe && m.reporting?.tag && m.reporting.token && secret && content) {
-    const key = Buffer.from(
-      hkdfSync3(
-        "sha256",
-        secret,
-        Buffer.alloc(0),
-        Buffer.concat([
-          Buffer.from(m.id),
-          Buffer.from(m.participant ?? m.chat),
-          // receiver: the group in a group, our own JID in a chat (set when the message is stored)
-          Buffer.from(m.chat.endsWith("@g.us") ? m.chat : m.meId ?? m.chat),
-          Buffer.from("Report Token")
-        ]),
-        32
-      )
-    );
-    evidence.push(
-      {
-        tag: "reporting",
-        attrs: {},
-        content: [{ tag: "reporting_tag", attrs: {}, content: m.reporting.tag }]
-      },
-      {
-        tag: "content_validation",
-        attrs: { type: "e2e_proto_message" },
-        content: [
-          {
-            tag: "reporting_token",
-            attrs: { v: String(m.reporting.version ?? 2) },
-            content: m.reporting.token
-          },
-          { tag: "reporting_token_key", attrs: {}, content: key }
-        ]
-      }
-    );
+  const reporting = [];
+  if (!m.fromMe && m.reporting?.tag) {
+    const validation = [
+      { tag: "reporting_tag", attrs: { id: m.id, ts_s: String(m.t) }, content: m.reporting.tag }
+    ];
+    if (m.reporting.token && secret && content) {
+      const key = Buffer.from(
+        hkdfSync7(
+          "sha256",
+          secret,
+          Buffer.alloc(0),
+          Buffer.concat([
+            Buffer.from(m.id),
+            Buffer.from(m.participant ?? m.chat),
+            Buffer.from(m.chat),
+            Buffer.from("Report Token")
+          ]),
+          32
+        )
+      );
+      validation.push(
+        { tag: "reporting_content", attrs: {}, content },
+        {
+          tag: "content_validation",
+          attrs: {},
+          content: [
+            {
+              tag: "reporting_token",
+              attrs: { v: String(m.reporting.version ?? 2) },
+              content: m.reporting.token
+            },
+            { tag: "reporting_token_key", attrs: {}, content: key }
+          ]
+        }
+      );
+    }
+    reporting.push({ tag: "reporting_validation", attrs: {}, content: validation });
   }
   const mediatype = MEDIA_TYPES.find(([k]) => m.message[k])?.[1];
   const who = m.fromMe ? { to: m.chat } : { from: kind === "group" ? m.chat : m.participant ?? m.chat };
@@ -6546,12 +8997,18 @@ function reportedMessageNode(m, kind) {
       ...kind === "group" && !m.fromMe && m.participant ? { participant: m.participant } : {}
     },
     content: [
+      ...reporting.length ? [{ tag: "reporting", attrs: {}, content: reporting }] : [],
       {
         tag: "raw",
-        attrs: { v: "2", ...mediatype && { mediatype } },
+        attrs: {
+          v: "2",
+          ...m.localMessageType !== void 0 && {
+            local_message_type: String(m.localMessageType)
+          },
+          ...mediatype && { mediatype }
+        },
         content: plain
-      },
-      ...evidence
+      }
     ]
   };
 }
@@ -6561,6 +9018,7 @@ function buildReport(kind, jid, id, o = {}) {
     throw new Error(`report flow "${flow}" is refused by the app itself`);
   if (o.wiTraceId !== void 0 && o.wiTraceId.length !== 24)
     throw new Error("wiTraceId must be exactly 24 characters");
+  const wiTraceId = o.wiTraceId ?? randomBytes8(16).toString("base64");
   const messages = (o.messages ?? []).slice(-210);
   if ((kind === "group" || kind === "newsletter") && o.subject === void 0)
     throw new Error(
@@ -6575,7 +9033,7 @@ function buildReport(kind, jid, id, o = {}) {
         attrs: {
           jid: normalize(jid),
           spam_flow: flow,
-          ...o.wiTraceId && { wi_trace_id: o.wiTraceId },
+          wi_trace_id: wiTraceId,
           ...o.isKnownChat !== void 0 && { is_known_chat: String(o.isKnownChat) },
           ...o.subject !== void 0 && { subject: o.subject },
           ...o.source && { source: normalize(o.source) }
@@ -13541,11 +15999,11 @@ function resolveAuthDir(o) {
 }
 
 // src/client/client.ts
-import { randomBytes as randomBytes13 } from "crypto";
+import { randomBytes as randomBytes14 } from "crypto";
 import { join as join5 } from "path";
 
 // src/auth/creds.ts
-import { randomBytes as randomBytes5, randomInt } from "crypto";
+import { randomBytes as randomBytes9, randomInt } from "crypto";
 import { chmodSync, existsSync as existsSync5, mkdirSync as mkdirSync5, readFileSync as readFileSync6, writeFileSync as writeFileSync6 } from "fs";
 import { dirname as dirname4 } from "path";
 function initAuthCreds() {
@@ -13562,7 +16020,7 @@ function initAuthCreds() {
     },
     signedPreKeyAt: Date.now(),
     registrationId: randomInt(1, 16380),
-    advSecretKey: randomBytes5(32).toString("base64"),
+    advSecretKey: randomBytes9(32).toString("base64"),
     nextPreKeyId: 1,
     pairingEphemeralKey: newIdentityKeyPair()
   };
@@ -13871,7 +16329,7 @@ var Connection = class {
 
 // src/client/guest.ts
 import { execFile } from "child_process";
-import { randomBytes as randomBytes6, randomUUID as randomUUID3 } from "crypto";
+import { randomBytes as randomBytes10, randomUUID as randomUUID3 } from "crypto";
 
 // src/client/fingerprint.ts
 import { randomInt as randomInt2 } from "crypto";
@@ -13905,7 +16363,7 @@ function randomFingerprint() {
 
 // src/client/guest.ts
 var GUEST_REG_URL = "https://v.whatsapp.net/v2/guest_reg";
-var be = (n, len) => {
+var be2 = (n, len) => {
   const b = Buffer.alloc(len);
   b.writeUIntBE(n, 0, len);
   return b;
@@ -13922,14 +16380,14 @@ var percentEncodeBytes = (b) => {
 function newGuestSession() {
   return {
     accessSessionId: randomUUID3(),
-    expid: randomBytes6(16).toString("base64url"),
+    expid: randomBytes10(16).toString("base64url"),
     fingerprint: randomFingerprint()
   };
 }
 async function guestReg(creds, config, o) {
   const [lc, lg] = o.locale ?? ["DE", "DE"];
   const fp = o.fingerprint ?? randomFingerprint();
-  const idBytes = randomBytes6(20);
+  const idBytes = randomBytes10(20);
   const q = (k, v) => `${k}=${encodeURIComponent(v)}`;
   const query = [
     q("mcc", "310"),
@@ -13940,10 +16398,10 @@ async function guestReg(creds, config, o) {
     q("device_id", randomUUID3()),
     q("access_session_id", o.accessSessionId ?? randomUUID3()),
     q("authkey", b64url(creds.noiseKey.publicKey)),
-    q("e_regid", b64url(be(creds.registrationId, 4))),
+    q("e_regid", b64url(be2(creds.registrationId, 4))),
     q("e_keytype", b64url(Buffer.from([5]))),
     q("e_ident", b64url(creds.signedIdentityKey.publicKey)),
-    q("e_skey_id", b64url(be(creds.signedPreKey.keyId, 3))),
+    q("e_skey_id", b64url(be2(creds.signedPreKey.keyId, 3))),
     q("e_skey_val", b64url(creds.signedPreKey.publicKey)),
     q("e_skey_sig", b64url(creds.signedPreKey.signature)),
     q("os_name", fp.osName),
@@ -14063,13 +16521,13 @@ function curlGet(url, headers) {
 }
 
 // src/client/pairing.ts
-import { createHash as createHash4, createHmac as createHmac3, timingSafeEqual } from "crypto";
+import { createHash as createHash5, createHmac as createHmac4, timingSafeEqual as timingSafeEqual2 } from "crypto";
 var DEFAULT_CONFIG = {
   version: [2, 3e3, 1050701434],
   browser: ["Windows", "Desktop"],
   countryCode: "US"
 };
-var be2 = (n, len) => {
+var be3 = (n, len) => {
   const b = Buffer.alloc(len);
   b.writeUIntBE(n, 0, len);
   return b;
@@ -14099,16 +16557,19 @@ function basePayload(config) {
     }
   };
 }
+function historySyncConfigOf(config) {
+  return {
+    fullSyncDaysLimit: 30,
+    storageQuotaMb: 10240,
+    ...historySyncFlags(config.historySync)
+  };
+}
 function registrationPayload(creds, config) {
   const deviceProps = encodeProto("DeviceProps", {
     os: config.browser[0],
     platformType: config.platformType ?? "DESKTOP",
     requireFullSync: false,
-    historySyncConfig: {
-      fullSyncDaysLimit: 30,
-      storageQuotaMb: 10240,
-      ...historySyncFlags(config.historySync)
-    },
+    historySyncConfig: historySyncConfigOf(config),
     version: { primary: 10, secondary: 15, tertiary: 7 }
   });
   return encodeProto("ClientPayload", {
@@ -14116,12 +16577,12 @@ function registrationPayload(creds, config) {
     passive: false,
     pull: false,
     devicePairingData: {
-      buildHash: createHash4("md5").update(config.version.join(".")).digest(),
+      buildHash: createHash5("md5").update(config.version.join(".")).digest(),
       deviceProps,
-      eRegid: be2(creds.registrationId, 4),
+      eRegid: be3(creds.registrationId, 4),
       eKeytype: Buffer.from([5]),
       eIdent: creds.signedIdentityKey.publicKey,
-      eSkeyId: be2(creds.signedPreKey.keyId, 3),
+      eSkeyId: be3(creds.signedPreKey.keyId, 3),
       eSkeyVal: creds.signedPreKey.publicKey,
       eSkeySig: creds.signedPreKey.signature
     }
@@ -14179,8 +16640,8 @@ function handlePairSuccess(stanza, creds) {
   });
   const hostedType = protoRoot().lookupEnum("proto.ADVEncryptionType").values["HOSTED"];
   const prefix = hm.accountType === hostedType ? HOSTED_ACCOUNT_SIG_PREFIX2 : Buffer.alloc(0);
-  const expected = createHmac3("sha256", Buffer.from(creds.advSecretKey, "base64")).update(Buffer.concat([prefix, hm.details])).digest();
-  if (expected.length !== hm.hmac.length || !timingSafeEqual(expected, hm.hmac)) {
+  const expected = createHmac4("sha256", Buffer.from(creds.advSecretKey, "base64")).update(Buffer.concat([prefix, hm.details])).digest();
+  if (expected.length !== hm.hmac.length || !timingSafeEqual2(expected, hm.hmac)) {
     throw new Error("Invalid account signature (HMAC)");
   }
   const accType = protoType("ADVSignedDeviceIdentity");
@@ -14247,1231 +16708,6 @@ function handlePairSuccess(stanza, creds) {
   return { reply, update };
 }
 
-// src/client/features/call/call-events.ts
-function waitingUsers(info) {
-  const room = (Array.isArray(info.content) ? info.content : []).find(
-    (k) => k.tag === "waiting_room"
-  );
-  return (Array.isArray(room?.content) ? room.content : []).filter(
-    (u) => u.tag === "user" && /^\d+(:\d+)?@(lid|s\.whatsapp\.net)$/.test(u.attrs["jid"] ?? "")
-  ).map((u) => ({
-    jid: u.attrs["jid"],
-    ...u.attrs["push_name"] && { name: u.attrs["push_name"].slice(0, 128) },
-    guest: u.attrs["account_kind"] === "guest",
-    state: u.attrs["state"] ?? ""
-  }));
-}
-function rosterUsers(info) {
-  const gi = (Array.isArray(info.content) ? info.content : []).find((k) => k.tag === "group_info");
-  return (Array.isArray(gi?.content) ? gi.content : []).filter(
-    (u) => u.tag === "user" && /^\d+(:\d+)?@(lid|s\.whatsapp\.net)$/.test(u.attrs["jid"] ?? "")
-  ).map((u) => ({
-    jid: u.attrs["jid"],
-    ...u.attrs["push_name"] && { name: u.attrs["push_name"].slice(0, 128) },
-    guest: u.attrs["account_kind"] === "guest",
-    state: u.attrs["state"] ?? ""
-  }));
-}
-function parseCall(node) {
-  const info = Array.isArray(node.content) ? node.content[0] : void 0;
-  if (!info) return void 0;
-  const callId = info.attrs["call-id"];
-  if (!callId) return void 0;
-  const hasVideo = Array.isArray(info.content) && info.content.some((c) => c.tag === "video");
-  return {
-    status: info.tag,
-    callId,
-    from: node.attrs["from"] ?? "",
-    ...info.attrs["call-creator"] && { creator: info.attrs["call-creator"] },
-    ...info.tag === "offer" && { isVideo: hasVideo },
-    ...(info.attrs["type"] === "group" || info.attrs["group-jid"] || Array.isArray(info.content) && info.content.some((c) => c.tag === "group_info")) && {
-      isGroup: true
-    },
-    ...info.attrs["group-jid"] && { group: info.attrs["group-jid"] },
-    ...info.attrs["lightweight"] === "1" && { lightweight: true },
-    ...info.tag === "offer" && (() => {
-      const reason = (Array.isArray(info.content) ? info.content : []).find(
-        (k) => k.tag === "silence"
-      )?.attrs["reason"];
-      return reason && /^[a-z0-9_]{1,64}$/.test(reason) ? { silence: reason } : {};
-    })(),
-    ...info.attrs["caller_pn"] && /^\d{5,20}@s\.whatsapp\.net$/.test(info.attrs["caller_pn"]) && {
-      callerPn: info.attrs["caller_pn"]
-    },
-    ...info.tag === "video" && /^\d{1,2}$/.test(info.attrs["state"] ?? "") && { videoState: Number(info.attrs["state"]) },
-    ...info.tag === "user_action" && info.attrs["action"] === "raise_hand" && {
-      handRaised: (Array.isArray(info.content) ? info.content : []).find((k) => k.tag === "raise_hand")?.attrs["raise-hand-state"] === "1"
-    },
-    ...info.tag === "mute_v2" && /^[01]$/.test(info.attrs["mute-state"] ?? "") && { muteState: info.attrs["mute-state"] === "1" },
-    ...info.tag === "screen_share" && /^[12]$/.test(info.attrs["screenshare_state"] ?? "") && {
-      screenShare: {
-        state: info.attrs["screenshare_state"] === "1" ? "started" : "stopped",
-        .../^\d{1,3}$/.test(info.attrs["version"] ?? "") && {
-          version: Number(info.attrs["version"])
-        },
-        .../^\d{1,10}$/.test(info.attrs["screen_share_id"] ?? "") && {
-          id: Number(info.attrs["screen_share_id"])
-        }
-      }
-    },
-    ...info.tag === "waiting_room_update" && { waitingRoom: waitingUsers(info) },
-    ...info.tag === "group_update" && { roster: rosterUsers(info) },
-    ...node.attrs["t"] && /^\d{1,12}$/.test(node.attrs["t"]) && { timestamp: Number(node.attrs["t"]) }
-  };
-}
-function rejectCall(callId, callCreator, id) {
-  return {
-    tag: "call",
-    attrs: { id, to: callCreator },
-    content: [
-      { tag: "reject", attrs: { "call-id": callId, "call-creator": callCreator, count: "0" } }
-    ]
-  };
-}
-function callAck(node) {
-  const first = Array.isArray(node.content) ? node.content[0] : void 0;
-  return {
-    tag: "ack",
-    attrs: {
-      id: node.attrs["id"] ?? "",
-      to: node.attrs["from"] ?? "",
-      class: "call",
-      ...first && { type: first.tag }
-    }
-  };
-}
-
-// src/client/features/message/comment.ts
-import { createCipheriv, createDecipheriv as createDecipheriv2, hkdfSync as hkdfSync4, randomBytes as randomBytes7 } from "crypto";
-var keyFor = (c) => Buffer.from(
-  hkdfSync4(
-    "sha256",
-    c.secret,
-    Buffer.alloc(32),
-    Buffer.concat([
-      Buffer.from(c.parentMsgId),
-      Buffer.from(c.parentSenderJid),
-      Buffer.from(c.modifierJid),
-      Buffer.from(c.useCase)
-    ]),
-    32
-  )
-);
-function encryptAddon(body, c) {
-  const iv = randomBytes7(12);
-  const cipher = createCipheriv("aes-256-gcm", keyFor(c), iv);
-  const plain = encodeProto("Message", body);
-  const out = Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
-  return { encPayload: new Uint8Array(out), encIv: new Uint8Array(iv) };
-}
-function decryptAddon(enc2, c) {
-  if (enc2.encPayload.length < 17) throw new Error("add-on too short");
-  const body = Buffer.from(enc2.encPayload);
-  const d = createDecipheriv2("aes-256-gcm", keyFor(c), enc2.encIv);
-  d.setAuthTag(body.subarray(body.length - 16));
-  const plain = Buffer.concat([d.update(body.subarray(0, body.length - 16)), d.final()]);
-  const T = protoType("Message");
-  return T.toObject(T.decode(plain), { bytes: Buffer, longs: Number });
-}
-function commentMessage(parent, text5, ctx) {
-  const enc2 = encryptAddon(
-    { extendedTextMessage: { text: text5 } },
-    { ...ctx, parentMsgId: parent.id, useCase: "Enc Comment" }
-  );
-  return {
-    encCommentMessage: {
-      targetMessageKey: {
-        remoteJid: parent.remoteJid,
-        fromMe: !!parent.fromMe,
-        id: parent.id,
-        participant: parent.participant ?? ctx.parentSenderJid
-      },
-      ...enc2
-    },
-    messageContextInfo: { messageSecret: randomBytes7(32) }
-  };
-}
-var SECRET_ENC_USE_CASE = {
-  EVENT_EDIT: "Event Edit",
-  MESSAGE_EDIT: "Message Edit",
-  POLL_EDIT: "Poll Edit",
-  POLL_ADD_OPTION: "Poll Add Option"
-};
-function secretEncryptedMessage(kind, parent, inner, ctx) {
-  const enc2 = encryptAddon(inner, {
-    ...ctx,
-    parentMsgId: parent.id,
-    useCase: SECRET_ENC_USE_CASE[kind]
-  });
-  return {
-    secretEncryptedMessage: {
-      targetMessageKey: {
-        remoteJid: parent.remoteJid,
-        fromMe: !!parent.fromMe,
-        id: parent.id,
-        participant: parent.participant ?? ctx.parentSenderJid
-      },
-      secretEncType: kind,
-      ...enc2
-    }
-  };
-}
-var decryptSecretEncrypted = (enc2, kind, ctx) => decryptAddon(enc2, { ...ctx, useCase: SECRET_ENC_USE_CASE[kind] });
-
-// src/client/features/message/event-message.ts
-import { createCipheriv as createCipheriv2, createDecipheriv as createDecipheriv3, hkdfSync as hkdfSync5, randomBytes as randomBytes8 } from "crypto";
-var seconds = (t) => t === void 0 ? void 0 : Math.floor(t instanceof Date ? t.getTime() / 1e3 : t);
-function eventMessage(o) {
-  if (!o.name.trim()) throw new Error("an event needs a name");
-  return {
-    eventMessage: {
-      name: o.name,
-      ...o.description !== void 0 && { description: o.description },
-      ...o.startTime !== void 0 && { startTime: seconds(o.startTime) },
-      ...o.endTime !== void 0 && { endTime: seconds(o.endTime) },
-      ...o.joinLink && { joinLink: o.joinLink },
-      ...o.location && { location: o.location },
-      isCanceled: o.isCanceled ?? false,
-      ...o.extraGuestsAllowed !== void 0 && { extraGuestsAllowed: o.extraGuestsAllowed },
-      isScheduleCall: o.isScheduledCall ?? false
-    },
-    messageContextInfo: { messageSecret: randomBytes8(32) }
-  };
-}
-var keyFor2 = (c) => Buffer.from(
-  hkdfSync5(
-    "sha256",
-    c.secret,
-    Buffer.alloc(32),
-    Buffer.concat([
-      Buffer.from(c.eventMsgId),
-      Buffer.from(c.eventCreatorJid),
-      Buffer.from(c.responderJid),
-      Buffer.from("Event Response")
-    ]),
-    32
-  )
-);
-var aadFor = (c) => Buffer.from(`${c.eventMsgId}\0${c.responderJid}`);
-function encryptEventResponse(response, c, now = Date.now()) {
-  const T = protoType("Message.EventResponseMessage");
-  const plain = T.encode(
-    T.fromObject({
-      response: response.response,
-      timestampMs: now,
-      ...response.extraGuestCount !== void 0 && { extraGuestCount: response.extraGuestCount }
-    })
-  ).finish();
-  const iv = randomBytes8(12);
-  const cipher = createCipheriv2("aes-256-gcm", keyFor2(c), iv);
-  cipher.setAAD(aadFor(c));
-  const body = Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()]);
-  return { encPayload: new Uint8Array(body), encIv: new Uint8Array(iv) };
-}
-function decryptEventResponse(enc2, c) {
-  if (enc2.encPayload.length < 17) throw new Error("event response too short");
-  const d = createDecipheriv3("aes-256-gcm", keyFor2(c), enc2.encIv);
-  d.setAAD(aadFor(c));
-  const body = Buffer.from(enc2.encPayload);
-  d.setAuthTag(body.subarray(body.length - 16));
-  const plain = Buffer.concat([d.update(body.subarray(0, body.length - 16)), d.final()]);
-  const T = protoType("Message.EventResponseMessage");
-  const o = T.toObject(T.decode(plain), { enums: String, longs: Number });
-  return { ...o, response: o.response ?? "UNKNOWN" };
-}
-function eventResponse(key, response, c) {
-  const enc2 = encryptEventResponse(response, c);
-  return {
-    encEventResponseMessage: {
-      eventCreationMessageKey: {
-        remoteJid: key.remoteJid,
-        fromMe: !!key.fromMe,
-        id: key.id,
-        ...key.participant && { participant: key.participant }
-      },
-      ...enc2
-    }
-  };
-}
-
-// src/client/meta-ai.ts
-import { createDecipheriv as createDecipheriv4, hkdfSync as hkdfSync6 } from "crypto";
-import { gunzipSync } from "zlib";
-var BOT_MESSAGE_INFO = "Bot Message";
-var MAX_SECRETS_PER_CHAT = 20;
-var MAX_SECRETS_TOTAL = 5e3;
-var MessageSecrets = class {
-  // `null` is a tombstone: the id was seen and its secret has been evicted to bound memory, but the
-  // *key* stays forever so `has()` keeps returning true for it - a later message reusing that id (an
-  // attacker's replay, or a collision) can never look "unseen" and get a fresh secret/author bound to
-  // it. Only the heavy payload (the 32-byte buffer) is freed, never the cheap anti-rebind marker.
-  #byId = /* @__PURE__ */ new Map();
-  /** Ids with a live (non-evicted) secret, oldest first - the eviction queue. */
-  #liveOrder = [];
-  #byChat = /* @__PURE__ */ new Map();
-  /** Who actually sent the message this id's secret belongs to (ourselves, for `rememberOwn`), and in
-   * which chat - set alongside the secret so a later secret-encrypted edit can be bound to its real
-   * author instead of trusting whoever the *editing* envelope claims to be. Never evicted: it's two
-   * small strings, not the 32-byte secret, and losing it would defeat the anti-rebind guarantee above
-   * just as surely as deleting the id from `#byId` would. */
-  #originById = /* @__PURE__ */ new Map();
-  /** The secret stored for exactly this message id (no chat-wide fallback), or `undefined` if never
-   * seen or if its secret has since been evicted. */
-  byId(id) {
-    return this.#byId.get(id) ?? void 0;
-  }
-  /** Who sent this id's message, and in which chat - as recorded when its secret was first seen. */
-  originOf(id) {
-    return this.#originById.get(id);
-  }
-  /** Is this id already known (first write wins: a later message with the same id cannot rebind it,
-   * even once its secret has been evicted)? */
-  has(id) {
-    return this.#byId.has(id);
-  }
-  /** First write wins, enforced here rather than left to every caller: an id already known (live or
-   * evicted) is a no-op, so a later message reusing it - whether that's a replay, an id collision, or
-   * eviction having freed the slot - can never rebind its secret or its recorded author. */
-  set(id, secret, chat, author) {
-    if (this.#byId.has(id)) return;
-    const buf = Buffer.from(secret);
-    this.#byId.set(id, buf);
-    this.#liveOrder.push(id);
-    if (author && chat) this.#originById.set(id, { author, chat });
-    while (this.#liveOrder.length > MAX_SECRETS_TOTAL) {
-      const oldest = this.#liveOrder.shift();
-      if (oldest === void 0 || this.#byId.get(oldest) == null) continue;
-      this.#byId.set(oldest, null);
-      for (const [chatKey, list2] of this.#byChat) {
-        const idx = list2.findIndex((e) => e.id === oldest);
-        if (idx === -1) continue;
-        list2.splice(idx, 1);
-        if (!list2.length) this.#byChat.delete(chatKey);
-        break;
-      }
-    }
-    if (!chat) return;
-    const list = (this.#byChat.get(chat) ?? []).filter((e) => e.id !== id && !e.secret.equals(buf));
-    list.unshift({ id, secret: buf });
-    list.length = Math.min(list.length, MAX_SECRETS_PER_CHAT);
-    this.#byChat.set(chat, list);
-  }
-  /** Secrets to try, most specific first (named ids, then the chat's recent ones), de-duplicated. */
-  candidates(ids, chat) {
-    const out = [];
-    const add = (b) => b && !out.some((o) => o.equals(b)) && out.push(b);
-    for (const id of ids) if (id) add(this.#byId.get(id) ?? void 0);
-    for (const e of this.#byChat.get(chat) ?? []) {
-      if (out.length >= 6) break;
-      add(e.secret);
-    }
-    return out;
-  }
-};
-var normalizeLid = (jid) => jid && jid.endsWith("@lid") && jid.includes(":") ? `${jid.split(":")[0]}@lid` : jid;
-var hkdf = (ikm, info) => Buffer.from(hkdfSync6("sha256", ikm, Buffer.alloc(0), info, 32));
-function decryptMsmsg(messageSecret, ctx, encIv, encPayload) {
-  const msgIds = [
-    ...new Set(
-      [ctx.botEditTargetId, ctx.stanzaId, ctx.metaTargetId].filter((x) => !!x)
-    )
-  ];
-  const targets = [
-    ...new Set(
-      [normalizeLid(ctx.targetSenderJid ?? ctx.meLid ?? ctx.meId), normalizeLid(ctx.meLid)].filter(
-        (x) => !!x
-      )
-    )
-  ];
-  if (!msgIds.length) throw new Error("msmsg: no target message id");
-  if (!targets.length) throw new Error("msmsg: no target JID");
-  if (encPayload.length < 16) throw new Error("msmsg: payload too short");
-  const bot = Buffer.from(ctx.botJid);
-  const k1 = hkdf(messageSecret, Buffer.from(BOT_MESSAGE_INFO));
-  const tag = Buffer.from(encPayload.subarray(encPayload.length - 16));
-  const body = Buffer.from(encPayload.subarray(0, encPayload.length - 16));
-  let last;
-  for (const id of msgIds) {
-    const idBuf = Buffer.from(id);
-    for (const target of targets) {
-      try {
-        const key = hkdf(k1, Buffer.concat([idBuf, Buffer.from(target), bot]));
-        const d = createDecipheriv4("aes-256-gcm", key, encIv);
-        d.setAAD(Buffer.concat([idBuf, Buffer.from([0]), bot]));
-        d.setAuthTag(tag);
-        return Buffer.concat([d.update(body), d.final()]);
-      } catch (e) {
-        last = e;
-      }
-    }
-  }
-  throw new Error("msmsg decryption failed: all key derivation candidates exhausted", {
-    cause: last
-  });
-}
-function extractMetaAiText(message) {
-  if (!message) return void 0;
-  const m = message;
-  const body = m["protocolMessage"]?.editedMessage ?? m;
-  const direct = body.extendedTextMessage?.text ?? body.conversation;
-  if (typeof direct === "string") return direct;
-  const rr = body.richResponseMessage;
-  if (!rr) return void 0;
-  const parts = (rr.submessages ?? []).map((s) => s.messageText).filter((t) => typeof t === "string" && t);
-  if (parts.length) return parts.join("\n");
-  const data = rr.unifiedResponse?.data;
-  const gzipData = rr.unifiedResponse?.gzipData;
-  for (const raw of [data, gzipData]) {
-    if (typeof raw !== "string") continue;
-    try {
-      const bytes2 = Buffer.from(raw, "base64");
-      const plain = raw === gzipData ? gunzipSync(bytes2) : bytes2;
-      const j = JSON.parse(plain.toString("utf8"));
-      const texts = (j.sections ?? []).map((s) => s.view_model?.primitive?.text).filter((t) => !!t);
-      if (texts.length) return texts.join("\n");
-    } catch {
-    }
-  }
-  return void 0;
-}
-
-// src/client/receiver.ts
-var S_WHATSAPP_NET2 = "s.whatsapp.net";
-var MIN_PREKEY_COUNT = 5;
-var UPLOAD_PREKEY_COUNT = 30;
-var MAX_RETRIES = 5;
-var REQUEST_TIMEOUT_MS = 2e4;
-var SECRET_ENC_TYPE_BY_NUMBER = {
-  1: "EVENT_EDIT",
-  2: "MESSAGE_EDIT",
-  4: "POLL_EDIT",
-  5: "POLL_ADD_OPTION"
-};
-function withAddressingFallback(lids, a, b, attempt) {
-  const altA = lids.swap(a);
-  const altB = lids.swap(b);
-  const tried = /* @__PURE__ */ new Set([`${a}\0${b}`]);
-  const combos = [[a, b]];
-  for (const [ca, cb] of [
-    [altA, b],
-    [a, altB],
-    [altA, altB]
-  ]) {
-    if (ca === void 0 || cb === void 0) continue;
-    const key = `${ca}\0${cb}`;
-    if (tried.has(key)) continue;
-    tried.add(key);
-    combos.push([ca, cb]);
-  }
-  let lastError;
-  for (const [ca, cb] of combos) {
-    try {
-      return attempt(ca, cb);
-    } catch (e) {
-      lastError = e;
-    }
-  }
-  throw lastError;
-}
-var children2 = (n, tag) => Array.isArray(n.content) ? n.content.filter((c) => tag === void 0 || c.tag === tag) : [];
-function noteLidFromAttrs(attrs, lids) {
-  const acting = attrs["participant"] ?? attrs["from"];
-  if (!acting) return;
-  const isLid = attrs["addressing_mode"] === "lid" || acting.endsWith("@lid");
-  const alt = isLid ? attrs["participant_pn"] ?? attrs["sender_pn"] ?? attrs["peer_recipient_pn"] : attrs["participant_lid"] ?? attrs["sender_lid"] ?? attrs["peer_recipient_lid"];
-  if (alt) lids.set(acting, alt);
-}
-var be3 = (n, len) => {
-  const b = Buffer.alloc(len);
-  b.writeUIntBE(n, 0, len);
-  return b;
-};
-function unpadRandomMax16(data) {
-  if (data.length === 0) throw new Error("unpad given empty bytes");
-  const pad = data[data.length - 1];
-  if (pad < 1 || pad > 16 || pad > data.length) throw new Error(`invalid padding length ${pad}`);
-  return data.subarray(0, data.length - pad);
-}
-function buildAck(node, meId) {
-  const from = node.attrs["from"] ?? "";
-  const participant = node.attrs["participant"];
-  const isEncryptNotification = node.tag === "notification" && node.attrs["type"] === "encrypt";
-  const omitParticipant = node.tag === "receipt" && participant === from;
-  const attrs = { id: node.attrs["id"] ?? "", to: from, class: node.tag };
-  if (participant && !omitParticipant) attrs["participant"] = participant;
-  if (node.attrs["recipient"]) attrs["recipient"] = node.attrs["recipient"];
-  if (node.attrs["type"] && !isEncryptNotification) attrs["type"] = node.attrs["type"];
-  if (node.tag === "message" && meId) attrs["from"] = meId;
-  return { tag: "ack", attrs };
-}
-var IqError = class extends Error {
-  constructor(node) {
-    const err = Array.isArray(node.content) ? node.content.find((c) => c.tag === "error") : void 0;
-    super(`iq error: ${JSON.stringify(node.content)}`);
-    this.node = node;
-    this.name = "IqError";
-    this.code = err?.attrs["code"];
-  }
-  node;
-  /** The `<error>` child's `code` attribute, e.g. `'404'` (item-not-found), `'401'`/`'403'` (forbidden). */
-  code;
-};
-var Receiver = class {
-  constructor(d) {
-    this.d = d;
-  }
-  d;
-  #pending = /* @__PURE__ */ new Map();
-  #acks = /* @__PURE__ */ new Map();
-  /** Acks of our own `<call>` stanzas (class=call), by stanza id. */
-  #callAcks = /* @__PURE__ */ new Map();
-  #retryCounts = /* @__PURE__ */ new Map();
-  #secrets = new MessageSecrets();
-  /** poll id -> options and who created it (from our own state or the creation message's author). */
-  #polls = /* @__PURE__ */ new Map();
-  /** ids of messages we sent: nothing a peer sends may overwrite their secret or poll data. */
-  #ownIds = /* @__PURE__ */ new Set();
-  #queue = Promise.resolve();
-  #idCounter = 0;
-  /** Route an incoming stanza. Returns true when it was handled here. */
-  handle(node) {
-    if (node.tag === "iq" && (node.attrs["type"] === "result" || node.attrs["type"] === "error")) {
-      const p = this.#pending.get(node.attrs["id"] ?? "");
-      if (p) {
-        this.#pending.delete(node.attrs["id"]);
-        if (node.attrs["type"] === "error") p.reject(new IqError(node));
-        else p.resolve(node);
-        return true;
-      }
-      return false;
-    }
-    if (node.tag === "ack" && node.attrs["class"] === "call") {
-      const p = this.#callAcks.get(node.attrs["id"] ?? "");
-      if (p) {
-        this.#callAcks.delete(node.attrs["id"]);
-        const failed = node.attrs["error"] && node.attrs["error"] !== "207";
-        if (failed) p.reject(new Error(`call rejected by server (error ${node.attrs["error"]})`));
-        else p.resolve(node);
-        return true;
-      }
-      return false;
-    }
-    if (node.tag === "ack" && (node.attrs["class"] === "message" || node.attrs["class"] === "status")) {
-      const p = this.#acks.get(node.attrs["id"] ?? "");
-      if (p) {
-        this.#acks.delete(node.attrs["id"]);
-        if (node.attrs["error"])
-          p.reject(new Error(`message rejected by server (error ${node.attrs["error"]})`));
-        else p.resolve(node);
-        return true;
-      }
-      return false;
-    }
-    if (node.tag === "status") {
-      const type = node.attrs["edit"] ? "revoke" : node.attrs["type"] ?? "text";
-      this.#sendSafe({
-        tag: "ack",
-        attrs: { id: node.attrs["id"] ?? "", to: node.attrs["from"] ?? "", class: "status", type }
-      });
-      this.d.onChannelStatus?.(node);
-      return true;
-    }
-    if (node.tag === "call") {
-      this.#sendSafe(callAck(node));
-      this.d.onCall?.(node);
-      return true;
-    }
-    if (node.tag === "message" || node.tag === "receipt" || node.tag === "notification") {
-      this.#queue = this.#queue.then(() => this.#process(node)).catch((e) => this.d.logger.event("receiver.error", e));
-      return true;
-    }
-    return false;
-  }
-  /** Remember what we sent: its secret (replies, votes) and, for polls, the option texts. */
-  rememberOwn(id, chat, message) {
-    this.#ownIds.add(id);
-    if (this.#ownIds.size > 2e3) this.#ownIds.delete(this.#ownIds.values().next().value);
-    const secret = message["messageContextInfo"]?.messageSecret;
-    if (secret) this.#secrets.set(id, secret, chat, this.d.creds.me?.id ?? "");
-    this.#notePoll(id, message, this.d.creds.me?.id ?? "", true);
-  }
-  /** Polls are identified by who created them *and* the id: two different peers may use the same id. */
-  #pollKey(creator, id) {
-    try {
-      return `${jidDecode(creator).user}|${id}`;
-    } catch {
-      return `${creator}|${id}`;
-    }
-  }
-  #notePoll(id, message, creator, own = false) {
-    if (!own && this.#ownIds.has(id)) return;
-    const pollKey = this.#pollKey(creator, id);
-    if (this.#polls.has(pollKey)) return;
-    const poll2 = message["pollCreationMessage"] ?? message["pollCreationMessageV2"] ?? message["pollCreationMessageV3"];
-    if (poll2?.options) {
-      this.#polls.set(pollKey, {
-        options: poll2.options.map((o) => o.optionName),
-        creator
-      });
-      if (this.#polls.size > 500) this.#polls.delete(this.#polls.keys().next().value);
-    }
-  }
-  /** Send a stanza as-is (fire and forget). */
-  sendNode(node) {
-    this.d.send(node);
-  }
-  /** Wait for everything queued so far (used by tests). */
-  idle() {
-    return this.#queue;
-  }
-  nextId() {
-    return `velowa-${Date.now().toString(36)}-${this.#idCounter++}`;
-  }
-  /** Send an iq and await its result/error. */
-  request(node) {
-    const id = node.attrs["id"] ?? this.nextId();
-    const withId = { ...node, attrs: { ...node.attrs, id } };
-    return new Promise((resolve2, reject) => {
-      const timer = setTimeout(() => {
-        this.#pending.delete(id);
-        reject(new Error(`request ${id} timed out`));
-      }, REQUEST_TIMEOUT_MS);
-      this.#pending.set(id, {
-        resolve: (n) => (clearTimeout(timer), resolve2(n)),
-        reject: (e) => (clearTimeout(timer), reject(e))
-      });
-      try {
-        this.d.send(withId);
-      } catch (e) {
-        clearTimeout(timer);
-        this.#pending.delete(id);
-        reject(e);
-      }
-    });
-  }
-  /** Send a message stanza and resolve with the server's `<ack class="message">`. */
-  /** Send a `<call>` stanza and wait for the server's `<ack class=call>` to it (the offer's carries the relay). */
-  sendCallAndWait(node, timeoutMs = 2e4) {
-    const id = node.attrs["id"] ?? "";
-    return new Promise((resolve2, reject) => {
-      const timer = setTimeout(() => {
-        this.#callAcks.delete(id);
-        reject(new Error(`no server ack for call stanza ${id}`));
-      }, timeoutMs);
-      this.#callAcks.set(id, {
-        resolve: (n) => (clearTimeout(timer), resolve2(n)),
-        reject: (e) => (clearTimeout(timer), reject(e))
-      });
-      try {
-        this.d.send(node);
-      } catch (e) {
-        clearTimeout(timer);
-        this.#callAcks.delete(id);
-        reject(e);
-      }
-    });
-  }
-  sendAndWaitAck(node) {
-    const id = node.attrs["id"] ?? "";
-    return new Promise((resolve2, reject) => {
-      const timer = setTimeout(() => {
-        this.#acks.delete(id);
-        reject(new Error(`no server ack for message ${id}`));
-      }, REQUEST_TIMEOUT_MS);
-      this.#acks.set(id, {
-        resolve: (n) => (clearTimeout(timer), resolve2(n)),
-        reject: (e) => (clearTimeout(timer), reject(e))
-      });
-      try {
-        this.d.send(node);
-      } catch (e) {
-        clearTimeout(timer);
-        this.#acks.delete(id);
-        reject(e);
-      }
-    });
-  }
-  // ---- pre-keys ----------------------------------------------------------------------------
-  /** Ask the server how many one-time pre-keys it still holds; top up when low. */
-  async ensurePreKeys() {
-    const res = await this.request({
-      tag: "iq",
-      attrs: { xmlns: "encrypt", type: "get", to: S_WHATSAPP_NET2 },
-      content: [{ tag: "count", attrs: {} }]
-    });
-    const count = Number(children2(res, "count")[0]?.attrs["value"] ?? 0);
-    this.d.logger.event("prekeys.server-count", { count });
-    if (count < MIN_PREKEY_COUNT) await this.uploadPreKeys(UPLOAD_PREKEY_COUNT);
-  }
-  /**
-   * Ask the server for its own record of our uploaded key bundle (`<iq xmlns="encrypt"><digest/></iq>`,
-   * `WAWebHandleDigestKey`): a 404 means it has none at all (the record was lost server-side, or never
-   * made it through), so the bundle is re-uploaded. Any other outcome - a mismatched registration id, a
-   * malformed response, a transient server error - is only logged: WA Web itself never re-uploads for
-   * those, trusting the ordinary low-prekey-count path (`ensurePreKeys`) to refresh things eventually.
-   */
-  async validateDigestKey() {
-    let res;
-    try {
-      res = await this.request({
-        tag: "iq",
-        attrs: { xmlns: "encrypt", type: "get", to: S_WHATSAPP_NET2 },
-        content: [{ tag: "digest", attrs: {} }]
-      });
-    } catch (e) {
-      if (e instanceof IqError && e.code === "404") {
-        this.d.logger.event("prekeys.digest-missing", {});
-        await this.uploadPreKeys(UPLOAD_PREKEY_COUNT);
-      } else {
-        this.d.logger.event("prekeys.digest-check-failed", e);
-      }
-      return;
-    }
-    const digest = children2(res, "digest")[0];
-    const regBytes = digest && children2(digest, "registration")[0]?.content;
-    const regId = regBytes instanceof Uint8Array ? regBytes.reduce((acc, b) => acc * 256 + b, 0) : void 0;
-    if (regId !== void 0 && regId !== this.d.creds.registrationId)
-      this.d.logger.event("prekeys.digest-reg-id-mismatch", {
-        server: regId,
-        local: this.d.creds.registrationId
-      });
-  }
-  async uploadPreKeys(count) {
-    const keys = await this.#generatePreKeys(count);
-    const { creds } = this.d;
-    const node = {
-      tag: "iq",
-      attrs: { xmlns: "encrypt", type: "set", to: S_WHATSAPP_NET2 },
-      content: [
-        { tag: "registration", attrs: {}, content: be3(creds.registrationId, 4) },
-        { tag: "type", attrs: {}, content: Buffer.from([5]) },
-        { tag: "identity", attrs: {}, content: creds.signedIdentityKey.publicKey },
-        { tag: "list", attrs: {}, content: keys.map(xmppPreKey) },
-        xmppSignedPreKey(creds)
-      ]
-    };
-    await this.request(node);
-    this.d.logger.event("prekeys.uploaded", { count, firstId: keys[0]?.id });
-  }
-  async #generatePreKeys(count) {
-    const { creds, storage } = this.d;
-    const keys = newPreKeys(creds.nextPreKeyId, count);
-    for (const k of keys) await storage.storePreKey(k.id, k.record);
-    creds.nextPreKeyId += count;
-    this.d.saveCreds();
-    return keys;
-  }
-  /**
-   * `<notification type="encrypt"><identity/></notification>`: the peer's primary device was re-registered
-   * (e.g. WhatsApp reinstalled) and got a new identity key. Drop our stored session for it (under the PN
-   * and LID forms, whichever we know) so the next send rebuilds it via a fresh, ADV-verified prekey fetch
-   * instead of silently encrypting to - or failing to decrypt from - the old identity. A companion device's
-   * own identity change does not affect this (only the primary's matters), and neither does our own (that
-   * would break our other devices' sessions with us).
-   */
-  async #handleIdentityChange(node) {
-    const from = node.attrs["from"];
-    if (!from) return;
-    let decoded;
-    try {
-      decoded = jidDecode(from);
-    } catch {
-      return;
-    }
-    if (decoded.device !== 0) return;
-    const { creds, storage, lids, logger } = this.d;
-    const pnUser = decoded.server === "lid" ? lids.pnUser(decoded.user) : decoded.user;
-    const lidUser = decoded.server === "lid" ? decoded.user : lids.lidUser(decoded.user);
-    const targets = new Set([decoded.user, pnUser, lidUser].filter((u) => !!u));
-    const isMe = [...targets].some(
-      (u) => creds.me && jidDecode(creds.me.id).user === u || creds.me?.lid && jidDecode(creds.me.lid).user === u
-    );
-    if (isMe) return;
-    for (const user of targets) await storage.removeSession(user, 0);
-    logger.event("identity.changed", { from });
-    this.d.onIdentityChange?.(from);
-  }
-  // ---- incoming stanzas -----------------------------------------------------------------------
-  async #process(node) {
-    const meId = this.d.creds.me?.id;
-    noteLidFromAttrs(node.attrs, this.d.lids);
-    if (node.tag === "notification") {
-      if (node.attrs["type"] === "encrypt") {
-        const count = children2(node, "count")[0];
-        if (count && Number(count.attrs["value"]) < MIN_PREKEY_COUNT) {
-          await this.uploadPreKeys(UPLOAD_PREKEY_COUNT).catch(
-            (e) => this.d.logger.event("prekeys.upload-failed", e)
-          );
-        }
-        if (children2(node, "identity")[0]) await this.#handleIdentityChange(node);
-      }
-      this.#sendSafe(buildAck(node, meId));
-      this.d.onNotification?.(node);
-      return;
-    }
-    if (node.tag === "receipt") {
-      this.#sendSafe(buildAck(node, meId));
-      this.d.onReceipt?.(node);
-      return;
-    }
-    await this.#processMessage(node);
-  }
-  async #processMessage(node) {
-    const { logger } = this.d;
-    const from = node.attrs["from"] ?? "";
-    const id = node.attrs["id"] ?? "";
-    const participant = node.attrs["participant"];
-    const author = participant ?? from;
-    const plaintexts = children2(node, "plaintext").filter((e) => e.content instanceof Uint8Array);
-    const encs = children2(node, "enc").filter((e) => e.content instanceof Uint8Array);
-    const isGroupEnc = (e) => e.attrs["type"] === "skmsg" || e.attrs["type"] === "frskmsg";
-    const ordered = [
-      ...plaintexts.map((p) => ({ ...p, attrs: { ...p.attrs, type: "plaintext" } })),
-      ...encs.filter((e) => !isGroupEnc(e)),
-      ...encs.filter(isGroupEnc)
-    ];
-    let decrypted = 0;
-    let retryable = 0;
-    const failures = [];
-    for (const enc2 of ordered) {
-      const type = enc2.attrs["type"] ?? "";
-      if (type !== "msmsg" && type !== "plaintext") retryable++;
-      try {
-        const data = enc2.content;
-        const plain = type === "plaintext" ? data : type === "msmsg" ? this.#decryptMsmsg(node, author, data) : await this.#decryptEnc(from, author, type, data);
-        const msg = await this.#decodeAndApply(node, plain, author, id, from, type === "msmsg");
-        decrypted++;
-        logger.event("message.decrypted", { id, from, participant, type, message: msg.json });
-        if (id && msg.json["deviceSentMessage"] && this.#isOwnAccount(author))
-          this.d.onOwnDeviceSent?.(id);
-        const decoded = { id, from, message: msg.json };
-        if (participant) decoded.participant = participant;
-        const ts = Number(node.attrs["t"]);
-        if (ts) decoded.timestamp = ts;
-        if (node.attrs["notify"]) decoded.pushName = node.attrs["notify"];
-        const rep = children2(node, "reporting")[0];
-        if (rep) {
-          const tag = children2(rep, "reporting_tag")[0]?.content;
-          const tok = children2(rep, "reporting_token")[0];
-          decoded.reporting = {
-            ...tag instanceof Uint8Array && { tag },
-            ...tok?.content instanceof Uint8Array && { token: tok.content },
-            ...tok?.attrs["v"] && { version: Number(tok.attrs["v"]) }
-          };
-        }
-        this.d.onMessage?.(decoded);
-      } catch (error) {
-        failures.push(`${type}: ${error.message}`);
-        logger.event("message.decrypt-failed", { id, from, participant, type, error });
-      }
-    }
-    const unavailable = children2(node, "unavailable")[0];
-    if (unavailable && ordered.length === 0 && id && from) {
-      const ts = Number(node.attrs["t"]);
-      this.d.onUnavailable?.({
-        id,
-        from,
-        ...participant && { participant },
-        ...ts && { timestamp: ts },
-        ...node.attrs["notify"] && { pushName: node.attrs["notify"] },
-        reason: (unavailable.attrs["type"] ?? "unknown").slice(0, 32),
-        ...node.attrs["type"] && { kind: node.attrs["type"] }
-      });
-    }
-    if (failures.length > 0 && decrypted === 0 && retryable > 0) await this.#sendRetry(node);
-    else if (decrypted > 0 && node.attrs["type"] !== "peer_msg" && !from.endsWith("@newsletter")) {
-      const attrs = { id, to: from };
-      if (participant) attrs["participant"] = participant;
-      this.#sendSafe({ tag: "receipt", attrs });
-    }
-    this.#sendSafe(buildAck(node, this.d.creds.me?.id));
-  }
-  /**
-   * The call key from an offer's `<enc>` (a Signal message from the caller's device carrying `Message.call.callKey`).
-   * Returns undefined when the envelope holds no call key.
-   */
-  async decryptCallKey(author, type, data) {
-    const plain = await this.#decryptEnc(author, author, type, data);
-    const msg = protoType("Message").toObject(protoType("Message").decode(plain), {
-      bytes: Buffer
-    });
-    const key = msg.call?.callKey;
-    return key && key.length >= 32 ? key : void 0;
-  }
-  async #decryptEnc(from, author, type, data) {
-    if (type === "skmsg" || type === "frskmsg") {
-      return unpadRandomMax16(
-        await this.d.cipher.groupDecrypt(from, signalAddressString(author), data)
-      );
-    }
-    if (type !== "pkmsg" && type !== "msg") throw new Error(`unsupported enc type "${type}"`);
-    const { name, device } = signalAddress(this.d.lids.resolve(author));
-    const res = await this.d.cipher.decrypt(name, device, type, data);
-    if (res.preKeyId !== void 0) await this.d.storage.removePreKey(res.preKeyId);
-    return unpadRandomMax16(res.plaintext);
-  }
-  #pollVote(raw, voter, chat) {
-    const upd = raw["pollUpdateMessage"];
-    const key = upd?.pollCreationMessageKey;
-    const vote = upd?.vote;
-    if (!key?.id || !vote?.encPayload || !vote?.encIv) return void 0;
-    const claimedCreator = key.fromMe ? this.d.creds.me?.id ?? "" : key.participant ?? key.remoteJid ?? chat;
-    const poll2 = this.#polls.get(this.#pollKey(claimedCreator, key.id));
-    const exact = this.#secrets.byId(key.id);
-    const secrets = exact ? [exact] : [];
-    if (!secrets.length) return { pollId: key.id, error: "poll secret unknown" };
-    const creator = poll2?.creator ?? claimedCreator;
-    let lastError = "poll vote did not decrypt";
-    for (const secret of secrets) {
-      try {
-        const hashes = withAddressingFallback(
-          this.d.lids,
-          creator,
-          voter,
-          (creatorJid, voterJid) => decryptPollVote(
-            { encPayload: new Uint8Array(vote.encPayload), encIv: new Uint8Array(vote.encIv) },
-            {
-              pollCreatorJid: creatorJid,
-              pollMsgId: key.id,
-              pollSecret: secret,
-              voterJid
-            }
-          )
-        );
-        const names = poll2 ? hashes.map((h) => poll2.options.find((n) => pollOptionHash(n) === h)).filter((n) => !!n) : void 0;
-        return { pollId: key.id, selected: hashes, ...names && { options: names } };
-      } catch (e) {
-        lastError = e.message;
-      }
-    }
-    return { pollId: key.id, error: lastError };
-  }
-  /** The secret of a message we sent or received (events and polls are answered with it). */
-  secretOf(id) {
-    return this.#secrets.byId(id);
-  }
-  /** Comments and encrypted reactions: decrypted with the parent post's secret, or an error saying why not. */
-  #addon(raw, who, chat) {
-    for (const [field, useCase] of [
-      ["encCommentMessage", "Enc Comment"],
-      ["encReactionMessage", "Enc Reaction"]
-    ]) {
-      const enc2 = raw[field];
-      const key = enc2?.targetMessageKey;
-      if (!key?.id || !enc2?.encPayload || !enc2?.encIv) continue;
-      const parentSender = key.fromMe ? this.d.creds.me?.id ?? "" : key.participant ?? key.remoteJid ?? chat;
-      const secret = this.#secrets.byId(key.id);
-      if (!secret) return { kind: useCase, targetId: key.id, error: "parent secret unknown" };
-      const strip = (j) => j.replace(/:\d+@/, "@");
-      try {
-        const message = withAddressingFallback(
-          this.d.lids,
-          strip(parentSender),
-          strip(who),
-          (parentSenderJid, modifierJid) => decryptAddon(
-            { encPayload: new Uint8Array(enc2.encPayload), encIv: new Uint8Array(enc2.encIv) },
-            { parentMsgId: key.id, parentSenderJid, modifierJid, secret, useCase }
-          )
-        );
-        return { kind: useCase, targetId: key.id, message };
-      } catch (e) {
-        return { kind: useCase, targetId: key.id, error: e.message };
-      }
-    }
-    return void 0;
-  }
-  #eventResponse(raw, responder, chat) {
-    const enc2 = raw["encEventResponseMessage"];
-    const key = enc2?.eventCreationMessageKey;
-    if (!key?.id || !enc2?.encPayload || !enc2?.encIv) return void 0;
-    const creator = key.fromMe ? this.d.creds.me?.id ?? "" : key.participant ?? key.remoteJid ?? chat;
-    const secret = this.#secrets.byId(key.id);
-    if (!secret) return { eventId: key.id, error: "event secret unknown" };
-    try {
-      const r = withAddressingFallback(
-        this.d.lids,
-        creator,
-        responder,
-        (eventCreatorJid, responderJid) => decryptEventResponse(
-          { encPayload: new Uint8Array(enc2.encPayload), encIv: new Uint8Array(enc2.encIv) },
-          { eventMsgId: key.id, eventCreatorJid, responderJid, secret }
-        )
-      );
-      return { eventId: key.id, ...r };
-    } catch (e) {
-      return { eventId: key.id, error: e.message };
-    }
-  }
-  /**
-   * `secretEncryptedMessage`: an event/message/poll edit, or a poll-add-option, via the same add-on
-   * mechanism as `#addon`. `MESSAGE_SCHEDULE` and anything else `comment.ts`'s `SecretEncType` doesn't name
-   * are not this client's concern yet (see `ConditionalRevealMessage` for the former) and are skipped.
-   */
-  #secretEncrypted(raw, who, chat) {
-    const enc2 = raw["secretEncryptedMessage"];
-    const key = enc2?.targetMessageKey;
-    if (!key?.id || !enc2?.encPayload || !enc2?.encIv) return void 0;
-    const kind = SECRET_ENC_TYPE_BY_NUMBER[Number(enc2.secretEncType)];
-    if (!kind) return void 0;
-    const secret = this.#secrets.byId(key.id);
-    if (!secret) return { kind, targetId: key.id, error: "parent secret unknown" };
-    const strip = (j) => j.replace(/:\d+@/, "@");
-    let parentSender;
-    if (kind === "POLL_ADD_OPTION") {
-      const claimedCreator = key.fromMe ? this.d.creds.me?.id ?? "" : key.participant ?? key.remoteJid ?? chat;
-      const creator = this.#polls.get(this.#pollKey(claimedCreator, key.id))?.creator;
-      if (!creator) return { kind, targetId: key.id, error: "poll unknown" };
-      parentSender = creator;
-    } else {
-      const origin = this.#secrets.originOf(key.id);
-      if (!origin || origin.chat !== chat)
-        return { kind, targetId: key.id, error: "parent unknown" };
-      try {
-        if (jidDecode(strip(origin.author)).user !== jidDecode(strip(who)).user) {
-          const swapped = this.d.lids.swap(strip(who));
-          if (!swapped || jidDecode(swapped).user !== jidDecode(strip(origin.author)).user)
-            return { kind, targetId: key.id, error: "editor is not the author" };
-        }
-      } catch {
-        return { kind, targetId: key.id, error: "editor is not the author" };
-      }
-      parentSender = origin.author;
-    }
-    try {
-      const message = withAddressingFallback(
-        this.d.lids,
-        strip(parentSender),
-        strip(who),
-        (parentSenderJid, modifierJid) => decryptSecretEncrypted(
-          { encPayload: new Uint8Array(enc2.encPayload), encIv: new Uint8Array(enc2.encIv) },
-          kind,
-          { parentMsgId: key.id, parentSenderJid, modifierJid, secret }
-        )
-      );
-      return { kind, targetId: key.id, message };
-    } catch (e) {
-      return { kind, targetId: key.id, error: e.message };
-    }
-  }
-  /** A peer-category stanza (the phone talking to its linked devices) from our own account. */
-  #isOwnPeer(node, author) {
-    return node.attrs["category"] === "peer" && this.#isOwnAccount(author);
-  }
-  /** Is this JID (any device) one of our own account's, by phone number or LID? */
-  #isOwnAccount(jid) {
-    const me = this.d.creds.me;
-    if (!me) return false;
-    try {
-      const a = jidDecode(jid);
-      const same = (other) => {
-        const b = jidDecode(other);
-        return a.user === b.user && a.domainType === b.domainType;
-      };
-      return same(me.id) || me.lid !== void 0 && same(me.lid);
-    } catch {
-      return false;
-    }
-  }
-  /** Meta AI reply: decrypt with the secret of the message it answers (see meta-ai.ts). */
-  #decryptMsmsg(node, author, data) {
-    const { creds } = this.d;
-    const meta = children2(node, "meta")[0]?.attrs ?? {};
-    const bot = children2(node, "bot")[0]?.attrs ?? {};
-    const botEditTargetId = bot["edit_target_id"] || void 0;
-    const candidates = this.#secrets.candidates(
-      [botEditTargetId, meta["target_id"], node.attrs["id"]],
-      node.attrs["from"] ?? ""
-    );
-    if (candidates.length === 0)
-      throw new Error("msmsg: no messageSecret known for the original message");
-    const m = protoType("MessageSecretMessage").toObject(
-      protoType("MessageSecretMessage").decode(data),
-      {
-        bytes: Buffer
-      }
-    );
-    if (!m.encIv || !m.encPayload) throw new Error("msmsg: missing encIv/encPayload");
-    let last;
-    for (const secret of candidates) {
-      try {
-        return decryptMsmsg(
-          secret,
-          {
-            // In a 1:1 chat with the bot the stanza has no participant: the bot is `from`.
-            botJid: author,
-            meId: creds.me?.id ?? "",
-            meLid: creds.me?.lid,
-            targetSenderJid: meta["target_sender_jid"],
-            botEditTargetId,
-            metaTargetId: meta["target_id"],
-            stanzaId: node.attrs["id"]
-          },
-          m.encIv,
-          m.encPayload
-        );
-      } catch (e) {
-        last = e;
-      }
-    }
-    throw last instanceof Error ? last : new Error("msmsg decryption failed");
-  }
-  async #decodeAndApply(node, plain, author, id, chat, lenient) {
-    const T = protoType("Message");
-    let decoded = T.decode(plain);
-    if (lenient) {
-      try {
-        const unpadded = T.decode(unpadRandomMax16(plain));
-        if (Object.keys(unpadded.toJSON()).some((k) => k !== "messageContextInfo"))
-          decoded = unpadded;
-      } catch {
-      }
-    }
-    const asJson = T.toObject(decoded, { longs: String, bytes: String, enums: String });
-    const raw = T.toObject(decoded, { bytes: Buffer });
-    const secret = raw.messageContextInfo?.messageSecret;
-    if (secret && !this.#ownIds.has(id) && !this.#secrets.has(id))
-      this.#secrets.set(id, secret, chat, author);
-    const shared = raw.protocolMessage?.appStateSyncKeyShare?.keys;
-    if (shared?.length && this.d.onAppStateKeys && !this.#isOwnPeer(node, author)) {
-      this.d.logger.event("appstate.key-share-rejected", { author, count: shared.length });
-    } else if (shared?.length && this.d.onAppStateKeys) {
-      const keys = shared.flatMap(
-        (k) => k.keyId?.keyId && k.keyData?.keyData ? [{ keyId: new Uint8Array(k.keyId.keyId), keyData: new Uint8Array(k.keyData.keyData) }] : []
-      );
-      if (keys.length) this.d.onAppStateKeys(keys);
-    }
-    const pdo = raw.protocolMessage?.peerDataOperationRequestResponseMessage?.peerDataOperationResult;
-    if (pdo?.length && this.d.onResentMessage) {
-      if (!this.#isOwnPeer(node, author)) {
-        this.d.logger.event("resend.rejected", { author });
-      } else {
-        for (const r of pdo) {
-          const bytes2 = r.placeholderMessageResendResponse?.webMessageInfoBytes;
-          if (bytes2) this.d.onResentMessage(new Uint8Array(bytes2));
-        }
-      }
-    }
-    const hist = raw.protocolMessage?.historySyncNotification;
-    if (hist && this.d.onHistory && this.#isOwnPeer(node, author)) {
-      const b = (x) => x instanceof Uint8Array ? new Uint8Array(x) : void 0;
-      const mk = b(hist["mediaKey"]);
-      if (mk || hist["initialHistBootstrapInlinePayload"]) {
-        const inline = b(hist["initialHistBootstrapInlinePayload"]);
-        this.d.onHistory({
-          ref: {
-            ...typeof hist["directPath"] === "string" && { directPath: hist["directPath"] },
-            mediaKey: mk ?? new Uint8Array(32),
-            ...b(hist["fileSha256"]) && { fileSha256: b(hist["fileSha256"]) },
-            ...b(hist["fileEncSha256"]) && { fileEncSha256: b(hist["fileEncSha256"]) },
-            ...hist["fileLength"] !== void 0 && { fileLength: Number(hist["fileLength"]) }
-          },
-          ...typeof hist["syncType"] === "number" || typeof hist["syncType"] === "string" ? { syncType: String(hist["syncType"]) } : {},
-          ...hist["chunkOrder"] !== void 0 && { chunkOrder: Number(hist["chunkOrder"]) },
-          ...hist["progress"] !== void 0 && { progress: Number(hist["progress"]) },
-          ...inline && { inline }
-        });
-        this.#sendSafe({
-          tag: "receipt",
-          attrs: { id: node.attrs["id"] ?? "", to: node.attrs["from"] ?? "", type: "hist_sync" }
-        });
-      }
-    } else if (hist) {
-      this.d.logger.event("history.rejected", { author });
-    }
-    const skdm = raw.senderKeyDistributionMessage;
-    if (skdm?.axolotlSenderKeyDistributionMessage && skdm.groupId) {
-      await this.d.cipher.processSenderKeyDistribution(
-        skdm.groupId,
-        signalAddressString(author),
-        new Uint8Array(skdm.axolotlSenderKeyDistributionMessage)
-      );
-      this.d.logger.event("sender-key.installed", { group: skdm.groupId, author });
-    }
-    this.#notePoll(id, asJson, author);
-    const vote = this.#pollVote(raw, author, chat);
-    if (vote) asJson["pollVote"] = vote;
-    const addon = this.#addon(raw, author, chat);
-    if (addon) asJson["addon"] = addon;
-    const rsvp = this.#eventResponse(raw, author, chat);
-    if (rsvp) asJson["eventResponse"] = rsvp;
-    const secretEdit = this.#secretEncrypted(raw, author, chat);
-    if (secretEdit) asJson["secretEdit"] = secretEdit;
-    const text5 = lenient ? extractMetaAiText(asJson) : void 0;
-    return { json: text5 !== void 0 ? { ...asJson, metaAiText: text5 } : asJson };
-  }
-  /** Ask the sender to re-encrypt for us; from the 2nd attempt on, include our key bundle. */
-  async #sendRetry(node) {
-    const { creds, logger } = this.d;
-    const id = node.attrs["id"] ?? "";
-    const key = `${id}:${node.attrs["participant"] ?? ""}`;
-    const count = (this.#retryCounts.get(key) ?? 0) + 1;
-    if (count > MAX_RETRIES) {
-      logger.event("retry.giving-up", { id });
-      const from = node.attrs["from"] ?? "";
-      const participant = node.attrs["participant"];
-      if (id && from)
-        this.d.onUndecryptable?.({
-          remoteJid: from,
-          id,
-          fromMe: false,
-          ...participant && { participant }
-        });
-      return;
-    }
-    this.#retryCounts.set(key, count);
-    const attrs = { id, type: "retry", to: node.attrs["from"] ?? "" };
-    if (node.attrs["recipient"]) attrs["recipient"] = node.attrs["recipient"];
-    if (node.attrs["participant"]) attrs["participant"] = node.attrs["participant"];
-    const content = [
-      {
-        tag: "retry",
-        attrs: { count: String(count), id, t: node.attrs["t"] ?? "", v: "1", error: "1" }
-      },
-      { tag: "registration", attrs: {}, content: be3(creds.registrationId, 4) }
-    ];
-    if (count > 1 && creds.account) {
-      const [pre] = await this.#generatePreKeys(1);
-      content.push({
-        tag: "keys",
-        attrs: {},
-        content: [
-          { tag: "type", attrs: {}, content: Buffer.from([5]) },
-          { tag: "identity", attrs: {}, content: creds.signedIdentityKey.publicKey },
-          xmppPreKey(pre),
-          xmppSignedPreKey(creds),
-          { tag: "device-identity", attrs: {}, content: creds.account }
-        ]
-      });
-    }
-    this.#sendSafe({ tag: "receipt", attrs, content });
-    logger.event("retry.sent", { id, count, withKeys: count > 1 });
-  }
-  #sendSafe(node) {
-    try {
-      this.d.send(node);
-    } catch (error) {
-      this.d.logger.event("send.failed", { tag: node.tag, error });
-    }
-  }
-};
-var xmppPreKey = (k) => ({
-  tag: "key",
-  attrs: {},
-  content: [
-    { tag: "id", attrs: {}, content: be3(k.id, 3) },
-    { tag: "value", attrs: {}, content: k.publicKey }
-  ]
-});
-var xmppSignedPreKey = (creds) => ({
-  tag: "skey",
-  attrs: {},
-  content: [
-    { tag: "id", attrs: {}, content: be3(creds.signedPreKey.keyId, 3) },
-    { tag: "value", attrs: {}, content: creds.signedPreKey.publicKey },
-    { tag: "signature", attrs: {}, content: creds.signedPreKey.signature }
-  ]
-});
-
 // src/client/features/chat/appstate-sync.ts
 import {
   mkdirSync as mkdirSync7,
@@ -15484,444 +16720,128 @@ import {
 } from "fs";
 import { join as join4 } from "path";
 
-// src/client/features/message/media.ts
-import {
-  createCipheriv as createCipheriv3,
-  createDecipheriv as createDecipheriv5,
-  createHash as createHash5,
-  createHmac as createHmac4,
-  hkdfSync as hkdfSync7,
-  randomBytes as randomBytes9,
-  timingSafeEqual as timingSafeEqual2
-} from "crypto";
-var HKDF_LABEL = {
-  "md-app-state": "App State",
-  "md-msg-hist": "History",
-  "sticker-pack": "Sticker Pack",
-  "sticker-pack-thumbnail": "Sticker Pack Thumbnail",
-  image: "Image",
-  video: "Video",
-  audio: "Audio",
-  document: "Document",
-  sticker: "Image"
-};
-var UPLOAD_PATH = {
-  image: "/mms/image",
-  video: "/mms/video",
-  audio: "/mms/audio",
-  document: "/mms/document",
-  sticker: "/mms/image"
-};
-var NEWSLETTER_PATH = {
-  image: "/newsletter/newsletter-image",
-  video: "/newsletter/newsletter-video",
-  audio: "/newsletter/newsletter-audio",
-  document: "/newsletter/newsletter-document",
-  sticker: "/newsletter/newsletter-image"
-};
-var NEWSLETTER_THUMBNAIL_PATH = "/newsletter/newsletter-thumbnail-image";
-var MEDIA_HOST = "mmg.whatsapp.net";
-var ORIGIN = "https://web.whatsapp.com";
-var MAC_LENGTH = 10;
-function mediaKeysForLabel(mediaKey, label) {
-  const okm = Buffer.from(
-    hkdfSync7("sha256", mediaKey, Buffer.alloc(0), `WhatsApp ${label} Keys`, 112)
-  );
-  return { iv: okm.subarray(0, 16), cipherKey: okm.subarray(16, 48), macKey: okm.subarray(48, 80) };
-}
-function mediaKeys(mediaKey, type) {
-  return mediaKeysForLabel(mediaKey, HKDF_LABEL[type]);
-}
-function encryptMediaWithLabel(plain, label, mediaKey = randomBytes9(32)) {
-  const { iv, cipherKey, macKey } = mediaKeysForLabel(mediaKey, label);
-  const cipher = createCipheriv3("aes-256-cbc", cipherKey, iv);
-  const body = Buffer.concat([cipher.update(plain), cipher.final()]);
-  const mac = createHmac4("sha256", macKey).update(iv).update(body).digest().subarray(0, MAC_LENGTH);
-  const encrypted = Buffer.concat([body, mac]);
-  return {
-    mediaKey,
-    encrypted,
-    fileSha256: createHash5("sha256").update(plain).digest(),
-    fileEncSha256: createHash5("sha256").update(encrypted).digest(),
-    fileLength: plain.length
-  };
-}
-function encryptMedia(plain, type, mediaKey = randomBytes9(32)) {
-  return encryptMediaWithLabel(plain, HKDF_LABEL[type], mediaKey);
-}
-function rawMedia(plain) {
-  const sha = createHash5("sha256").update(plain).digest();
-  return {
-    mediaKey: Buffer.alloc(0),
-    encrypted: Buffer.from(plain),
-    fileSha256: sha,
-    fileEncSha256: sha,
-    fileLength: plain.length
-  };
-}
-function stripMediaKeys(message) {
-  for (const body of Object.values(message)) {
-    if (body && typeof body === "object") {
-      const b = body;
-      delete b["mediaKey"];
-      delete b["fileEncSha256"];
-      delete b["mediaKeyTimestamp"];
-    }
-  }
-}
-var MediaVerificationError = class extends Error {
-};
-function decryptMedia(encrypted, mediaKey, type, expect = {}) {
-  if (expect.unencrypted) {
-    const hash = expect.fileSha256 ?? expect.fileEncSha256;
-    if (!hash)
-      throw new Error("unencrypted media needs fileSha256 or fileEncSha256 to verify against");
-    const plain2 = Buffer.from(encrypted);
-    if (!timingSafeEqualSafe(createHash5("sha256").update(plain2).digest(), hash))
-      throw new MediaVerificationError("media hash mismatch");
-    return plain2;
-  }
-  if (mediaKey.length !== 32) throw new Error("mediaKey must be 32 bytes");
-  if (encrypted.length <= MAC_LENGTH) throw new Error("media payload too short");
-  if (expect.fileEncSha256 && !timingSafeEqualSafe(createHash5("sha256").update(encrypted).digest(), expect.fileEncSha256)) {
-    throw new MediaVerificationError("encrypted media hash mismatch");
-  }
-  const { iv, cipherKey, macKey } = mediaKeys(mediaKey, type);
-  const body = Buffer.from(encrypted.subarray(0, encrypted.length - MAC_LENGTH));
-  const mac = Buffer.from(encrypted.subarray(encrypted.length - MAC_LENGTH));
-  const expectedMac = createHmac4("sha256", macKey).update(iv).update(body).digest().subarray(0, MAC_LENGTH);
-  if (!timingSafeEqualSafe(expectedMac, mac)) throw new MediaVerificationError("media MAC mismatch");
-  const d = createDecipheriv5("aes-256-cbc", cipherKey, iv);
-  const plain = Buffer.concat([d.update(body), d.final()]);
-  if (expect.fileSha256 && !timingSafeEqualSafe(createHash5("sha256").update(plain).digest(), expect.fileSha256)) {
-    throw new MediaVerificationError("media hash mismatch");
-  }
-  return plain;
-}
-var timingSafeEqualSafe = (a, b) => a.length === b.length && timingSafeEqual2(a, b);
-var mediaConnRequest = () => ({
-  tag: "iq",
-  attrs: { type: "set", xmlns: "w:m", to: "s.whatsapp.net" },
-  content: [{ tag: "media_conn", attrs: {} }]
+// src/client/features/chat/chat-labels.ts
+var META_AI_LIST_ID = "__meta_ai_list__";
+var emptyProjection = () => ({
+  labels: /* @__PURE__ */ new Map(),
+  memberships: /* @__PURE__ */ new Map()
 });
-function parseMediaConn(res, now = Date.now()) {
-  const mc = Array.isArray(res.content) ? res.content.find((c) => c.tag === "media_conn") : void 0;
-  if (!mc) throw new Error("no media_conn in response");
-  const hosts = (Array.isArray(mc.content) ? mc.content : []).filter((c) => c.tag === "host").map((c) => c.attrs["hostname"]);
-  return { hosts, auth: mc.attrs["auth"] ?? "", ttl: Number(mc.attrs["ttl"] ?? 0), fetchedAt: now };
-}
-var uploadToken = (hash) => Buffer.from(hash).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-var pollOptionHash2 = (name, imageSha256) => createHash5("sha256").update(
-  createHash5("sha256").update(name, "utf8").digest("hex") + Buffer.from(imageSha256).toString("base64"),
-  "utf8"
-).digest("hex");
-async function uploadMedia(conn, type, media, fetchImpl = fetch, channel = false, pathOverride, extraQuery) {
-  const token = uploadToken(media.fileEncSha256);
-  const query = extraQuery ? "&" + Object.entries(extraQuery).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&") : "";
-  let lastError;
-  for (const host of conn.hosts) {
-    const url = `https://${host}${pathOverride ?? (channel ? NEWSLETTER_PATH[type] : UPLOAD_PATH[type])}/${token}?auth=${encodeURIComponent(conn.auth)}&token=${token}${query}`;
-    try {
-      const res = await fetchImpl(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/octet-stream", Origin: ORIGIN },
-        body: new Uint8Array(media.encrypted)
-      });
-      const json = await res.json().catch(() => void 0);
-      if (json?.url && json.direct_path) {
-        const t = json.thumbnail_info;
-        return {
-          url: json.url,
-          directPath: json.direct_path,
-          ...json.handle && { handle: json.handle },
-          ...t?.thumbnail_direct_path && t.thumbnail_sha256 && {
-            thumbnail: {
-              directPath: t.thumbnail_direct_path,
-              sha256: Buffer.from(t.thumbnail_sha256, "base64")
-            }
-          }
-        };
-      }
-      lastError = new Error(
-        `upload to ${host} failed (HTTP ${res.status}): ${JSON.stringify(json)}`
-      );
-    } catch (e) {
-      lastError = e;
-    }
-  }
-  throw new Error("media upload failed on all hosts", { cause: lastError });
-}
-async function deleteMedia(conn, type, directPath, fileEncSha256, handle, fetchImpl = fetch) {
-  const path = directPath.split("?")[0];
-  if (!path.startsWith("/") || path.startsWith("//") || /[\\@\s]|\.\.|[\u0000-\u001f]/.test(path))
-    throw new Error("unsafe media directPath");
-  if (fileEncSha256.length !== 32) throw new Error("fileEncSha256 must be a 32 byte sha256");
-  const token = uploadToken(fileEncSha256);
-  const dMd = Buffer.from(path, "utf8").toString("base64url");
-  let lastError;
-  for (const host of conn.hosts) {
-    const url = `https://${host}${UPLOAD_PATH[type]}/${token}?token=${token}&d_md=${dMd}&auth=${encodeURIComponent(conn.auth)}${handle ? `&e_handle=${encodeURIComponent(handle)}` : ""}`;
-    try {
-      const res = await fetchImpl(url, { method: "DELETE", headers: { Origin: ORIGIN } });
-      if (res.ok) return;
-      lastError = new Error(`delete on ${host} failed (HTTP ${res.status})`);
-    } catch (e) {
-      lastError = e;
-    }
-  }
-  throw new Error("media delete failed on all hosts", { cause: lastError });
-}
-var MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
-function safeMediaUrls(ref, extraHosts = []) {
-  const urls = [];
-  const hosts = [MEDIA_HOST, ...extraHosts];
-  const dp = ref.directPath;
-  if (dp !== void 0) {
-    if (!dp.startsWith("/") || dp.startsWith("//") || /[\\@\s]|\.\.|[\u0000-\u001f]/.test(dp))
-      throw new Error("unsafe media directPath");
-    for (const host of hosts) {
-      const u = new URL(dp, `https://${host}`);
-      if (u.hostname !== host || u.protocol !== "https:" || u.username || u.password || u.port)
-        throw new Error("unsafe media directPath");
-      urls.push(u.toString());
-    }
-  }
-  if (ref.url) {
-    try {
-      const u = new URL(ref.url);
-      const okHost = u.hostname === MEDIA_HOST || u.hostname.endsWith(".whatsapp.net") || hosts.includes(u.hostname);
-      if (u.protocol === "https:" && okHost && !u.username && !u.password && !u.port)
-        urls.push(u.toString());
-    } catch {
-    }
-  }
-  return urls;
-}
-async function readCapped(res, limit) {
-  const declared = Number(res.headers.get("content-length"));
-  if (declared > limit) throw new Error(`media too large (${declared} > ${limit} bytes)`);
-  if (!res.body) return new Uint8Array(await res.arrayBuffer());
-  const chunks = [];
-  let total = 0;
-  const reader = res.body.getReader();
-  for (; ; ) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.length;
-    if (total > limit) {
-      await reader.cancel();
-      throw new Error(`media too large (> ${limit} bytes)`);
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks);
-}
-var RetryableHttpError = class extends Error {
-  constructor(status, retryAfterSec) {
-    super(`download failed: HTTP ${status}`);
-    this.status = status;
-    this.retryAfterSec = retryAfterSec;
-  }
-  status;
-  retryAfterSec;
+var membershipKey = (labelId, chatJid) => `${labelId}\0${chatJid}`;
+var num2 = (v) => {
+  if (v === void 0 || v === null || v === "") return void 0;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : void 0;
 };
-var sleep = (ms) => new Promise((resolve2) => setTimeout(resolve2, ms));
-async function downloadMedia(ref, type, fetchImpl = fetch, extraHosts = []) {
-  const urls = safeMediaUrls(ref, extraHosts);
-  if (!urls.length)
-    throw new Error("media message has neither a usable directPath nor a WhatsApp https url");
-  const limit = Math.min(
-    MAX_DOWNLOAD_BYTES,
-    ref.fileLength !== void 0 ? ref.fileLength + 16 + MAC_LENGTH : MAX_DOWNLOAD_BYTES
-  );
-  const MAX_ATTEMPTS_PER_URL = 3;
-  let lastError;
-  for (const url of [...new Set(urls)]) {
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS_PER_URL; attempt++) {
-      try {
-        const res = await fetchImpl(url, { headers: { Origin: ORIGIN }, redirect: "error" });
-        if (!res.ok) {
-          if (res.status === 429 || res.status >= 500) {
-            const retryAfter = Number(res.headers.get("retry-after"));
-            throw new RetryableHttpError(
-              res.status,
-              Number.isFinite(retryAfter) ? retryAfter : void 0
-            );
-          }
-          throw new Error(`download failed: HTTP ${res.status}`);
-        }
-        return decryptMedia(await readCapped(res, limit), ref.mediaKey, type, {
-          ...ref.fileSha256 && { fileSha256: ref.fileSha256 },
-          ...ref.fileEncSha256 && { fileEncSha256: ref.fileEncSha256 },
-          ...ref.unencrypted && { unencrypted: true }
-        });
-      } catch (e) {
-        if (e instanceof MediaVerificationError) throw e;
-        lastError = e;
-        const retryable = e instanceof RetryableHttpError || e instanceof TypeError;
-        if (!retryable || attempt === MAX_ATTEMPTS_PER_URL) break;
-        const retryAfterMs = e instanceof RetryableHttpError && e.retryAfterSec ? e.retryAfterSec * 1e3 : 0;
-        await sleep(Math.max(retryAfterMs, 300 * 2 ** (attempt - 1)));
-      }
-    }
-  }
-  throw new Error("media download failed", { cause: lastError });
-}
-var DEFAULT_MIME = {
-  image: "image/jpeg",
-  video: "video/mp4",
-  audio: "audio/ogg; codecs=opus",
-  document: "application/octet-stream",
-  sticker: "image/webp"
-};
-function mediaMessage(type, media, uploaded, o = {}, nowSeconds = Math.floor(Date.now() / 1e3)) {
-  const common = {
-    url: uploaded.url,
-    directPath: uploaded.directPath,
-    mediaKey: media.mediaKey,
-    fileEncSha256: media.fileEncSha256,
-    fileSha256: media.fileSha256,
-    fileLength: media.fileLength,
-    mediaKeyTimestamp: nowSeconds,
-    mimetype: o.mimetype ?? DEFAULT_MIME[type]
-  };
-  const dims = { ...o.width && { width: o.width }, ...o.height && { height: o.height } };
-  const thumb = o.jpegThumbnail ? { jpegThumbnail: o.jpegThumbnail } : {};
-  switch (type) {
-    case "image":
-      return {
-        message: {
-          imageMessage: { ...common, ...dims, ...thumb, ...o.caption && { caption: o.caption } }
-        },
-        mediaType: "image"
-      };
-    case "video":
-      return {
-        message: {
-          videoMessage: {
-            ...common,
-            ...dims,
-            ...thumb,
-            ...o.seconds !== void 0 && { seconds: o.seconds },
-            ...o.gifPlayback && { gifPlayback: true },
-            ...o.caption && { caption: o.caption }
-          }
-        },
-        mediaType: o.gifPlayback ? "gif" : "video"
-      };
-    case "audio":
-      return {
-        message: {
-          audioMessage: {
-            ...common,
-            ...o.seconds !== void 0 && { seconds: o.seconds },
-            ...o.ptt && { ptt: true },
-            ...o.waveform && { waveform: o.waveform }
-          }
-        },
-        mediaType: o.ptt ? "ptt" : "audio"
-      };
-    case "document":
-      return {
-        message: {
-          documentMessage: {
-            ...common,
-            ...thumb,
-            fileName: o.fileName ?? "file",
-            title: o.fileName ?? "file",
-            ...o.caption && { caption: o.caption }
-          }
-        },
-        mediaType: "document"
-      };
-    case "sticker":
-      return { message: { stickerMessage: { ...common, ...dims } }, mediaType: "sticker" };
-  }
-}
-function mediaOf(message) {
-  const inner = normalizeMessageContent(message) ?? message;
-  const map = [
-    ["imageMessage", "image"],
-    ["videoMessage", "video"],
-    ["audioMessage", "audio"],
-    ["documentMessage", "document"],
-    ["stickerMessage", "sticker"]
-  ];
-  for (const [field, type] of map) {
-    const m = inner[field];
-    if (m?.["mediaKey"]) {
-      const b = (x) => typeof x === "string" ? new Uint8Array(Buffer.from(x, "base64")) : x instanceof Uint8Array ? x : void 0;
-      return {
-        type,
-        ref: {
-          url: m["url"],
-          directPath: m["directPath"],
-          ...m["fileLength"] !== void 0 && { fileLength: Number(m["fileLength"]) },
-          mediaKey: b(m["mediaKey"]),
-          ...b(m["fileSha256"]) && { fileSha256: b(m["fileSha256"]) },
-          ...b(m["fileEncSha256"]) && { fileEncSha256: b(m["fileEncSha256"]) }
-        }
-      };
-    }
-  }
-  return void 0;
-}
-function thumbnailOf(message) {
-  const b = (x) => typeof x === "string" ? new Uint8Array(Buffer.from(x, "base64")) : x instanceof Uint8Array ? x : void 0;
-  for (const body of Object.values(message)) {
-    const m = body;
-    const directPath = m?.["thumbnailDirectPath"];
-    if (typeof directPath !== "string") continue;
-    const encSha256 = b(m["thumbnailEncSha256"]);
-    if (!encSha256)
-      return {
-        directPath,
-        mediaKey: new Uint8Array(0),
-        unencrypted: true,
-        ...b(m["thumbnailSha256"]) && { fileSha256: b(m["thumbnailSha256"]) }
-      };
-    const mediaKey = b(m["mediaKey"]);
-    if (!mediaKey || mediaKey.length !== 32)
-      throw new Error("thumbnail claims encryption (thumbnailEncSha256) but has no valid mediaKey");
-    return {
-      directPath,
-      mediaKey,
-      fileEncSha256: encSha256,
-      ...b(m["thumbnailSha256"]) && { fileSha256: b(m["thumbnailSha256"]) }
-    };
-  }
-  return void 0;
-}
-async function fetchStickerPack(packId, fetchImpl = fetch) {
-  const url = `https://static.whatsapp.net/sticker?lottie=1&cat=sticker_pack_data&id=${encodeURIComponent(packId)}&lg=en`;
-  const res = await fetchImpl(url, { headers: { Origin: ORIGIN } });
-  if (!res.ok) throw new Error(`sticker pack lookup failed: HTTP ${res.status}`);
-  const packs = await res.json();
-  const pack = packs[0];
-  if (!pack) throw new Error(`no sticker pack found for id ${packId}`);
-  const b642 = (x) => x ? new Uint8Array(Buffer.from(x, "base64")) : void 0;
+var isLabelEvent = (e) => e.collection === "regular" && (e.action === "label_edit" || e.action === "label_jid");
+function toLabel(id, a, e) {
+  const type = a["type"];
   return {
-    packId: pack["sticker-pack-id"] ?? packId,
-    name: pack.name ?? "",
-    publisher: pack.publisher ?? "",
-    description: pack.description ?? "",
-    animated: !!pack.animated,
-    ...pack["tray-image-id"] && { trayImageId: pack["tray-image-id"] },
-    stickers: (pack.stickers ?? []).map((s) => ({
-      ...s["direct-path"] && { directPath: s["direct-path"] },
-      ...s.url && { url: s.url },
-      ...b642(s["media-key"]) && { mediaKey: b642(s["media-key"]) },
-      ...b642(s["enc-file-hash"]) && { fileEncSha256: b642(s["enc-file-hash"]) },
-      ...b642(s["file-hash"]) && { fileSha256: b642(s["file-hash"]) },
-      ...s["file-size"] !== void 0 && { fileSize: s["file-size"] },
-      ...s.mimetype && { mimetype: s.mimetype },
-      ...s.width !== void 0 && { width: s.width },
-      ...s.height !== void 0 && { height: s.height },
-      emojis: s.emojis ?? [],
-      ...s["accessibility-text"] && { accessibilityText: s["accessibility-text"] },
-      ...s.handle && { handle: s.handle }
-    }))
+    id,
+    name: typeof a["name"] === "string" ? a["name"] : "",
+    ...num2(a["color"]) !== void 0 && { color: num2(a["color"]) },
+    ...num2(a["predefinedId"]) !== void 0 && { predefinedId: num2(a["predefinedId"]) },
+    ...num2(a["orderIndex"]) !== void 0 && { orderIndex: num2(a["orderIndex"]) },
+    ...typeof a["isActive"] === "boolean" && { isActive: a["isActive"] },
+    ...typeof type === "string" && CHAT_LIST_TYPES.includes(type) && { type },
+    ...typeof a["isImmutable"] === "boolean" && { isImmutable: a["isImmutable"] },
+    ...num2(a["muteEndTimeMs"]) !== void 0 && { muteEndTimeMs: num2(a["muteEndTimeMs"]) },
+    ...e.timestamp !== void 0 && { timestamp: e.timestamp }
   };
+}
+function applyLabelEvents(proj, events) {
+  let seen = false;
+  for (const e of events) {
+    if (!isLabelEvent(e) || e.operation !== "set") continue;
+    const value = e.value ?? {};
+    if (e.action === "label_edit") {
+      if (e.index.length !== 2) continue;
+      const id = e.index[1] ?? "";
+      if (!id) continue;
+      seen = true;
+      const action = value["labelEditAction"] ?? {};
+      if (action["deleted"] === true) {
+        proj.labels.delete(id);
+        for (const [k, m] of proj.memberships) if (m.labelId === id) proj.memberships.delete(k);
+        continue;
+      }
+      const next = toLabel(id, action, e);
+      const prev = proj.labels.get(id);
+      if (next.orderIndex === void 0 && prev?.orderIndex !== void 0)
+        next.orderIndex = prev.orderIndex;
+      proj.labels.set(id, next);
+    } else {
+      if (e.index.length !== 3) continue;
+      const labelId = e.index[1] ?? "";
+      const chatJid = e.index[2] ?? "";
+      if (!labelId || !chatJid || !chatJid.includes("@")) continue;
+      seen = true;
+      const action = value["labelAssociationAction"] ?? {};
+      const key = membershipKey(labelId, chatJid);
+      if (action["labeled"] === true)
+        proj.memberships.set(key, {
+          labelId,
+          chatJid,
+          ...e.timestamp !== void 0 && { timestamp: e.timestamp }
+        });
+      else proj.memberships.delete(key);
+    }
+  }
+  return seen;
+}
+function isCustomLabel(l) {
+  if (l.id === META_AI_LIST_ID) return false;
+  if (l.type === "CUSTOM") return true;
+  if (l.type === void 0 || l.type === "NONE") return l.predefinedId === void 0;
+  return false;
+}
+var isNumericId = (id) => /^\d+$/.test(id);
+function compareIds(a, b) {
+  const an = isNumericId(a);
+  const bn = isNumericId(b);
+  if (an && bn) {
+    const d = Number(a) - Number(b);
+    if (d !== 0) return d;
+    return a < b ? -1 : a > b ? 1 : 0;
+  }
+  if (an !== bn) return an ? -1 : 1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+function buildChatLabelsView(proj, syncState) {
+  const labels = [...proj.labels.values()].filter(isCustomLabel).map((l) => ({ ...l })).sort((a, b) => {
+    const ao = a.orderIndex;
+    const bo = b.orderIndex;
+    if (ao !== bo) {
+      if (ao === void 0) return 1;
+      if (bo === void 0) return -1;
+      return ao - bo;
+    }
+    return compareIds(a.id, b.id);
+  });
+  const custom = new Set(labels.map((l) => l.id));
+  const memberships = [...proj.memberships.values()].filter((m) => custom.has(m.labelId)).map((m) => ({ ...m })).sort((a, b) => compareIds(a.labelId, b.labelId) || (a.chatJid < b.chatJid ? -1 : 1));
+  return { syncState, labels, memberships };
+}
+var serializeProjection = (proj, version, complete) => ({
+  version,
+  complete,
+  labels: [...proj.labels.values()],
+  memberships: [...proj.memberships.values()]
+});
+function parseStoredProjection(raw) {
+  if (!raw || typeof raw !== "object") return void 0;
+  const r = raw;
+  if (!Number.isInteger(r.version) || typeof r.complete !== "boolean") return void 0;
+  if (!Array.isArray(r.labels) || !Array.isArray(r.memberships)) return void 0;
+  const proj = emptyProjection();
+  for (const l of r.labels) {
+    if (!l || typeof l.id !== "string" || !l.id) return void 0;
+    proj.labels.set(l.id, l);
+  }
+  for (const m of r.memberships) {
+    if (!m || typeof m.labelId !== "string" || typeof m.chatJid !== "string") return void 0;
+    proj.memberships.set(membershipKey(m.labelId, m.chatJid), m);
+  }
+  return { version: r.version, complete: r.complete, proj };
 }
 
 // src/client/features/chat/appstate-sync.ts
@@ -15934,6 +16854,7 @@ var APP_STATE_COLLECTIONS = [
 ];
 var MAX_ATTEMPTS = 3;
 var MAX_ROUNDS = 200;
+var LABELS_FILE = "regular.labels.json";
 var KNOWN = new Set(APP_STATE_COLLECTIONS);
 function assertKnown(name) {
   if (!KNOWN.has(name)) throw new Error(`unknown app-state collection "${name}"`);
@@ -15956,6 +16877,10 @@ var AppStateSync = class {
   #macs = /* @__PURE__ */ new Map();
   #latestKeyId;
   #running = Promise.resolve();
+  /** Chat-label projection of the `regular` collection; `undefined` until loaded / when there is none. */
+  #labels;
+  #labelsLoaded = false;
+  #labelsDirty = false;
   get keyCount() {
     return this.#keys.size;
   }
@@ -15983,6 +16908,7 @@ var AppStateSync = class {
       await this.#sync([collection]);
       const c = this.#collection(collection);
       const macs = this.#macsOf(collection);
+      const baseVersion = c.version;
       const built = c.buildPatch(
         new Uint8Array(Buffer.from(keyId, "base64")),
         keyData,
@@ -16021,16 +16947,23 @@ var AppStateSync = class {
       c.commitPending();
       for (const m of built.addedMacs) macs.set(b64(m.indexMac), b64(m.valueMac));
       for (const r of built.removedIndexMacs) macs.delete(b64(r));
+      const events = mutations.map(
+        (m) => toEvent(collection, {
+          index: JSON.parse(m.index),
+          operation: m.operation,
+          value: m.value
+        })
+      );
+      const labelsChanged = collection === "regular" && this.#foldLabels({
+        before: baseVersion,
+        after: c.version,
+        snapshot: false,
+        more: false,
+        events
+      });
       this.#persist(collection);
-      for (const m of mutations) {
-        this.d.onEvent(
-          toEvent(collection, {
-            index: JSON.parse(m.index),
-            operation: m.operation,
-            value: m.value
-          })
-        );
-      }
+      for (const e of events) this.d.onEvent(e);
+      if (labelsChanged) this.#notifyLabels();
       this.d.logger.event("appstate.pushed", {
         collection,
         version: built.version,
@@ -16047,12 +16980,136 @@ var AppStateSync = class {
       assertKnown(name);
       this.#collections.delete(name);
       rmSync2(join4(this.d.dir, `${name}.state`), { force: true });
+      if (name === "regular") {
+        rmSync2(join4(this.d.dir, LABELS_FILE), { force: true });
+        this.#labels = void 0;
+        this.#labelsLoaded = true;
+        this.#labelsDirty = false;
+      }
     }
   }
   /** Sync the given collections (serialised: concurrent calls queue up). */
   sync(names = APP_STATE_COLLECTIONS) {
     this.#running = this.#running.then(() => this.#sync(names)).catch((e) => this.d.logger.event("appstate.sync-error", e));
     return this.#running;
+  }
+  /**
+   * The custom chat labels and their chat memberships, folded from the `regular` collection and persisted
+   * with it, so they can be read after a restart without re-downloading anything. Check `syncState`
+   * before trusting the lists:
+   * - `uninitialized`: no projection that matches the collection yet. A store written before this existed
+   *   stays here across ordinary patches until a snapshot of `regular` has been applied
+   *   (`reset(['regular'])` then `sync(['regular'])`).
+   * - `partial`: a rebuild stopped before its last page, or the collection's integrity check is known to
+   *   disagree (or could not be read).
+   * - `synced`: the lists mirror the collection at that version.
+   */
+  labels() {
+    const c = this.#collection("regular");
+    const stored = this.#labelStore();
+    if (!stored || stored.version !== c.version)
+      return buildChatLabelsView(emptyProjection(), { state: "uninitialized" });
+    const synced = stored.complete && this.#macMismatchFatal(c) === false;
+    return buildChatLabelsView(stored.proj, {
+      state: synced ? "synced" : "partial",
+      version: stored.version
+    });
+  }
+  #labelStore() {
+    if (this.#labelsLoaded) return this.#labels;
+    this.#labelsLoaded = true;
+    const p = join4(this.d.dir, LABELS_FILE);
+    try {
+      if (existsSync6(p)) this.#labels = parseStoredProjection(JSON.parse(readFileSync8(p, "utf8")));
+    } catch {
+      this.#labels = void 0;
+    }
+    return this.#labels;
+  }
+  #writeLabels() {
+    if (!this.#labelsDirty) return;
+    this.#labelsDirty = false;
+    const s = this.#labels;
+    if (!s) return;
+    this.#write(
+      join4(this.d.dir, LABELS_FILE),
+      JSON.stringify(serializeProjection(s.proj, s.version, s.complete))
+    );
+  }
+  #notifyLabels() {
+    if (!this.d.onLabels) return;
+    try {
+      this.d.onLabels(this.labels());
+    } catch (error) {
+      this.d.logger.event("appstate.labels-listener-failed", error);
+    }
+  }
+  /**
+   * Once the aggregate hash of a collection disagrees with the peers' (a patch authenticated by its
+   * patch MAC but failing the snapshot MAC), the collection's content is no longer provably the account's.
+   * The wasm bridge has no getter for the flag; it is part of the serialized state, so read it from there.
+   * `undefined` means it could not be determined, which callers must treat as "not fully trusted".
+   */
+  #macMismatchFatal(c) {
+    try {
+      const s = JSON.parse(Buffer.from(c.serializeState()).toString("utf8"));
+      if (s.mac_mismatch_fatal === void 0) return false;
+      return typeof s.mac_mismatch_fatal === "boolean" ? s.mac_mismatch_fatal : void 0;
+    } catch {
+      return void 0;
+    }
+  }
+  /**
+   * Fold what one answer (or our own pushed patch) changed into the label projection. Returns true when the
+   * lists may have changed, so listeners are told.
+   *
+   * The projection is bound to a collection version and only ever extended from exactly that version, so a
+   * gap (a store that predates the projection, an interrupted sync) leaves it stale instead of wrong:
+   * `labels()` then reports `uninitialized` until a snapshot rebuilds it.
+   */
+  #foldLabels(a) {
+    const cur = this.#labelStore();
+    const labelEvents = a.events.some(isLabelEvent);
+    const set = (version, complete, proj) => {
+      this.#labels = { version, complete, proj };
+      this.#labelsLoaded = true;
+      this.#labelsDirty = true;
+    };
+    if (a.snapshot) {
+      const proj = emptyProjection();
+      applyLabelEvents(proj, a.events);
+      set(a.after, !a.more, proj);
+      return true;
+    }
+    if (a.after === a.before) {
+      if (a.before > 0 && a.answerVersion === "0") return false;
+      if (cur && cur.version === a.before) {
+        if (!cur.complete && !a.more) {
+          cur.complete = true;
+          this.#labelsDirty = true;
+          return true;
+        }
+        return false;
+      }
+      if (a.before === 0 && !a.more) {
+        set(0, true, emptyProjection());
+        return true;
+      }
+      return false;
+    }
+    if (cur && cur.version === a.before) {
+      applyLabelEvents(cur.proj, a.events);
+      const wasComplete = cur.complete;
+      set(a.after, cur.complete || !a.more, cur.proj);
+      return labelEvents || !wasComplete && !a.more;
+    }
+    if (a.before === 0) {
+      const proj = emptyProjection();
+      applyLabelEvents(proj, a.events);
+      set(a.after, !a.more, proj);
+      return true;
+    }
+    return false;
   }
   #collection(name) {
     assertKnown(name);
@@ -16078,6 +17135,7 @@ var AppStateSync = class {
   }
   #persist(name) {
     assertKnown(name);
+    if (name === "regular") this.#writeLabels();
     this.#write(join4(this.d.dir, `${name}.state`), this.#collection(name).serializeState());
     this.#write(
       join4(this.d.dir, `${name}.macs.json`),
@@ -16128,20 +17186,15 @@ var AppStateSync = class {
         return;
       }
       const nodes = [];
+      const snapshotAsked = /* @__PURE__ */ new Set();
       for (const name of todo) {
         const version = this.#collection(name).version;
-        this.d.logger.event("appstate.sync", {
-          name,
-          version,
-          snapshot: forceSnapshot.has(name) || !version
-        });
+        const wantSnapshot = forceSnapshot.delete(name) || !version;
+        this.d.logger.event("appstate.sync", { name, version, snapshot: wantSnapshot });
+        if (wantSnapshot) snapshotAsked.add(name);
         nodes.push({
           tag: "collection",
-          attrs: {
-            name,
-            version: String(version),
-            return_snapshot: String(forceSnapshot.delete(name) || !version)
-          }
+          attrs: { name, version: String(version), return_snapshot: String(wantSnapshot) }
         });
       }
       const res = await this.d.request({
@@ -16158,8 +17211,13 @@ var AppStateSync = class {
           this.d.logger.event("appstate.unrequested-collection", { name: name.slice(0, 64) });
           continue;
         }
+        if (answered.has(name)) {
+          this.d.logger.event("appstate.duplicate-collection", { name });
+          continue;
+        }
         answered.add(name);
         try {
+          if (snapshotAsked.has(name)) assertSnapshotAnswered(node);
           const before = this.#collection(name).version;
           const more = await this.#applyCollection(name, node);
           const progressed = this.#collection(name).version > before;
@@ -16184,6 +17242,8 @@ var AppStateSync = class {
     const kids12 = (n, tag) => Array.isArray(n.content) ? n.content.filter((x) => x.tag === tag) : [];
     const events = [];
     const download = this.d.download ?? downloadMedia;
+    const before = c.version;
+    let snapshotApplied = false;
     const snapshotNode = kids12(node, "snapshot")[0];
     if (snapshotNode?.content instanceof Uint8Array) {
       const ref = protoType("ExternalBlobReference").toObject(
@@ -16195,6 +17255,7 @@ var AppStateSync = class {
       macs.clear();
       for (const m of res.addedMacs) macs.set(b64(m.indexMac), b64(m.valueMac));
       events.push(...res.mutations);
+      snapshotApplied = true;
       this.d.logger.event("appstate.snapshot-applied", {
         name,
         version: c.version,
@@ -16221,9 +17282,20 @@ var AppStateSync = class {
         mutations: res.mutations.length
       });
     }
+    const more = node.attrs["has_more_patches"] === "true";
+    const decoded = events.map((m) => toEvent(name, m));
+    const labelsChanged = name === "regular" && this.#foldLabels({
+      before,
+      after: c.version,
+      snapshot: snapshotApplied,
+      more,
+      events: decoded,
+      answerVersion: node.attrs["version"]
+    });
     this.#persist(name);
-    for (const m of events) this.d.onEvent(toEvent(name, m));
-    return node.attrs["has_more_patches"] === "true";
+    for (const e of decoded) this.d.onEvent(e);
+    if (labelsChanged) this.#notifyLabels();
+    return more;
   }
   /**
    * Patches the server relays may carry no `version`; it is then the next one after ours (the patches of a
@@ -16250,6 +17322,13 @@ var AppStateSync = class {
     return encodeProto("SyncdPatch", full);
   }
 };
+function assertSnapshotAnswered(node) {
+  const version = node.attrs["version"];
+  if (!version || version === "0") return;
+  const kids12 = Array.isArray(node.content) ? node.content : [];
+  if (kids12.some((k) => k.tag === "snapshot" || k.tag === "patches" || k.tag === "patch")) return;
+  throw new Error(`snapshot requested but the answer (version ${version}) carries no data`);
+}
 function toEvent(collection, m) {
   let value;
   let timestamp;
@@ -16316,128 +17395,6 @@ function interpret(e) {
       return {};
   }
 }
-
-// src/client/features/chat/chat-actions.ts
-function messageRange(last) {
-  if (!last?.length) return void 0;
-  return {
-    lastMessageTimestamp: last[last.length - 1].messageTimestamp,
-    messages: last.map((m) => {
-      if (!m.key.id || !m.key.remoteJid) throw new Error("incomplete message key in range");
-      if (m.key.remoteJid.endsWith("@g.us") && !m.key.fromMe && !m.key.participant)
-        throw new Error("a group message from someone else needs its participant");
-      if (!m.messageTimestamp) throw new Error("missing timestamp in last message list");
-      return {
-        key: {
-          remoteJid: m.key.remoteJid,
-          fromMe: m.key.fromMe ?? false,
-          id: m.key.id,
-          ...m.key.participant && { participant: m.key.participant }
-        },
-        messageTimestamp: m.messageTimestamp
-      };
-    })
-  };
-}
-var plan = (collection, index, version, valueObject, operation = "set") => ({
-  collection,
-  mutation: { operation, index: JSON.stringify(index), version, valueObject }
-});
-var mute = (jid, untilMs) => plan("regular_high", ["mute", jid], 2, {
-  muteAction: { muted: untilMs !== null, ...untilMs !== null && { muteEndTimestamp: untilMs } }
-});
-var archive = (jid, archived, last) => plan("regular_low", ["archive", jid], 3, {
-  archiveChatAction: {
-    archived,
-    ...messageRange(last) && { messageRange: messageRange(last) }
-  }
-});
-var markRead = (jid, read, last) => plan("regular_low", ["markChatAsRead", jid], 3, {
-  markChatAsReadAction: { read, ...messageRange(last) && { messageRange: messageRange(last) } }
-});
-var pin = (jid, pinned) => plan("regular_low", ["pin_v1", jid], 5, { pinAction: { pinned } });
-var star = (key, starred) => plan(
-  "regular_low",
-  ["star", key.remoteJid, key.id, key.fromMe ? "1" : "0", key.participant ?? "0"],
-  2,
-  { starAction: { starred } }
-);
-var deleteChat = (jid, last) => plan("regular_high", ["deleteChat", jid, "1"], 6, {
-  deleteChatAction: { ...messageRange(last) && { messageRange: messageRange(last) } }
-});
-var clearChat = (jid, last) => plan("regular_high", ["clearChat", jid, "1", "0"], 6, {
-  clearChatAction: { ...messageRange(last) && { messageRange: messageRange(last) } }
-});
-var deleteMessageForMe = (key, timestamp, deleteMedia2 = false) => plan(
-  "regular_high",
-  ["deleteMessageForMe", key.remoteJid, key.id, key.fromMe ? "1" : "0", "0"],
-  3,
-  {
-    deleteMessageForMeAction: { deleteMedia: deleteMedia2, messageTimestamp: timestamp }
-  }
-);
-var pushName = (name) => plan("critical_block", ["setting_pushName"], 1, { pushNameSetting: { name } });
-var contact = (jid, c) => plan(
-  "critical_unblock_low",
-  ["contact", jid],
-  2,
-  c ? { contactAction: c } : { contactAction: {} },
-  c ? "set" : "remove"
-);
-var addLabel = (l) => plan("regular", ["label_edit", l.id], 3, {
-  labelEditAction: {
-    name: l.name,
-    color: l.color,
-    ...l.predefinedId && { predefinedId: l.predefinedId },
-    ...l.deleted !== void 0 && { deleted: l.deleted }
-  }
-});
-var labelChat = (jid, labelId, labeled) => plan("regular", ["label_jid", labelId, jid], 3, { labelAssociationAction: { labeled } });
-var labelMessage = (jid, labelId, messageId, labeled) => plan("regular", ["label_message", labelId, jid, messageId, "0", "0"], 3, {
-  labelAssociationAction: { labeled }
-});
-var chatEphemeral = (jid, seconds2) => plan("regular", ["ephemeral", jid], 1, {
-  chatEphemeralAction: { ephemeralExpiration: seconds2, ephemeralSettingTimestamp: Date.now() }
-});
-var lockChat = (jid, locked) => plan("regular_high", ["lock_chat", jid], 1, { lockChatAction: { locked } });
-var favorites = (jids) => plan("regular", ["favorites"], 1, { favoritesAction: { favorites: jids.map((id) => ({ id })) } });
-var disableLinkPreviews = (isPreviewsDisabled) => plan("regular", ["setting_disableLinkPreviews"], 8, {
-  privacySettingDisableLinkPreviewsAction: { isPreviewsDisabled }
-});
-var relayAllCalls = (isEnabled) => plan("regular", ["setting_relayAllCalls"], 8, { privacySettingRelayAllCalls: { isEnabled } });
-var privateProcessing = (enabled) => plan("regular", ["setting_private_processing"], 1, {
-  privateProcessingSettingAction: { privateProcessingStatus: enabled ? "ENABLED" : "DISABLED" }
-});
-var muteStatus = (jid, muted) => plan("regular", ["user_status_mute", jid], 1, { userStatusMuteAction: { muted } });
-var quickReply2 = (q) => plan("regular", ["quick_reply", q.timestamp ?? String(Math.floor(Date.now() / 1e3))], 2, {
-  quickReplyAction: {
-    shortcut: q.shortcut,
-    message: q.message,
-    keywords: q.keywords ?? [],
-    count: 0,
-    deleted: q.deleted ?? false
-  }
-});
-var reorderLabels = (sortedLabelIds) => plan("regular", ["label_reordering"], 1, { labelReorderingAction: { sortedLabelIds } });
-function toOutgoing(p) {
-  return {
-    operation: p.mutation.operation,
-    index: p.mutation.index,
-    version: p.mutation.version,
-    value: encodeProto("SyncActionValue", { timestamp: Date.now(), ...p.mutation.valueObject })
-  };
-}
-var statusPrivacy = (audience, jids = [], allowSharing) => {
-  const mode = audience === "contacts" ? "CONTACTS" : audience === "except" ? "DENY_LIST" : "ALLOW_LIST";
-  return plan("regular_high", ["status_privacy"], 7, {
-    statusPrivacy: {
-      mode,
-      modes: [mode],
-      ...audience !== "contacts" && { userJid: jids },
-      ...allowSharing !== void 0 && { shareToFb: false, shareToIg: false }
-    }
-  });
-};
 
 // src/client/features/contact/contacts.ts
 var kids = (n, tag) => n && Array.isArray(n.content) ? n.content.filter((c) => tag === void 0 || c.tag === tag) : [];
@@ -17090,7 +18047,7 @@ var text2 = (n) => {
   if (typeof n.content === "string") return n.content;
   return n.content instanceof Uint8Array ? Buffer.from(n.content).toString("utf8") : void 0;
 };
-var num = (v) => v !== void 0 && v !== "" && !Number.isNaN(Number(v)) ? Number(v) : void 0;
+var num3 = (v) => v !== void 0 && v !== "" && !Number.isNaN(Number(v)) ? Number(v) : void 0;
 function parseGroup(nodeOrResult) {
   const group = nodeOrResult.tag === "group" ? nodeOrResult : kids4(nodeOrResult, "group")[0];
   if (!group) throw new Error("no <group> in response");
@@ -17111,15 +18068,16 @@ function parseGroup(nodeOrResult) {
     id,
     subject: a["subject"] ?? "",
     ...a["s_o"] && { subjectOwner: a["s_o"] },
-    ...num(a["s_t"]) !== void 0 && { subjectTime: num(a["s_t"]) },
-    ...num(a["creation"]) !== void 0 && { creation: num(a["creation"]) },
+    ...num3(a["s_t"]) !== void 0 && { subjectTime: num3(a["s_t"]) },
+    ...num3(a["creation"]) !== void 0 && { creation: num3(a["creation"]) },
     ...a["creator"] && { owner: a["creator"] },
     ...descNode && text2(kids4(descNode, "body")[0]) !== void 0 && { desc: text2(kids4(descNode, "body")[0]) },
     ...descNode?.attrs["id"] && { descId: descNode.attrs["id"] },
-    size: num(a["size"]) ?? participants.length,
+    size: num3(a["size"]) ?? participants.length,
     addressingMode: a["addressing_mode"] === "lid" ? "lid" : "pn",
     restrict: kids4(group, "locked").length > 0,
     announce: kids4(group, "announcement").length > 0,
+    historyEnabled: kids4(group, "group_history").length > 0,
     isCommunity: kids4(group, "parent").length > 0,
     isCommunityAnnounce: kids4(group, "default_sub_group").length > 0,
     ...kids4(group, "linked_parent")[0]?.attrs["jid"] && {
@@ -17127,6 +18085,9 @@ function parseGroup(nodeOrResult) {
     },
     joinApprovalMode: kids4(group, "membership_approval_mode").length > 0,
     memberAddAll: text2(kids4(group, "member_add_mode")[0]) === "all_member_add",
+    ...text2(kids4(group, "member_share_group_history_mode")[0]) && {
+      shareHistoryMode: text2(kids4(group, "member_share_group_history_mode")[0])
+    },
     ...eph && { ephemeralDuration: Number(eph) },
     participants
   };
@@ -17361,12 +18322,21 @@ var Groups = class {
     }
     return out;
   }
-  async create(subject, participants, meId = "") {
+  /**
+   * Create a group. `shareHistoryMode` states who may later share the group's history with a new
+   * member; the app always sends it at creation and defaults to letting every member do so. Leaving it
+   * off entirely means the group is created with whatever the server picks, which is not necessarily
+   * the same thing.
+   */
+  async create(subject, participants, meId = "", shareHistoryMode = "all_member_share") {
     const res = await this.#query("@g.us", "set", [
       {
         tag: "create",
         attrs: { subject, key: generateMessageId(meId || "0@s.whatsapp.net") },
-        content: participants.map((jid) => ({ tag: "participant", attrs: { jid } }))
+        content: [
+          ...participants.map((jid) => ({ tag: "participant", attrs: { jid } })),
+          { tag: "member_share_group_history_mode", attrs: {}, content: shareHistoryMode }
+        ]
       }
     ]);
     return parseGroup(res);
@@ -17429,9 +18399,9 @@ var Groups = class {
     return parseGroup(await this.#query("@g.us", "get", [{ tag: "invite", attrs: { code } }]));
   }
   /** Disappearing messages: seconds (86400, 604800, 7776000) or 0 to turn off. */
-  async setEphemeral(jid, seconds2) {
+  async setEphemeral(jid, seconds3) {
     await this.#query(jid, "set", [
-      seconds2 ? { tag: "ephemeral", attrs: { expiration: String(seconds2) } } : { tag: "not_ephemeral", attrs: {} }
+      seconds3 ? { tag: "ephemeral", attrs: { expiration: String(seconds3) } } : { tag: "not_ephemeral", attrs: {} }
     ]);
   }
   /** `announcement` = only admins send; `locked` = only admins edit info. */
@@ -17572,7 +18542,7 @@ var Communities = class {
   inviteInfo = (code) => this.#groups.inviteInfo(code);
   setSubject = (jid, subject) => this.#groups.setSubject(jid, subject);
   setDescription = (jid, text5) => this.#groups.setDescription(jid, text5);
-  setEphemeral = (jid, seconds2) => this.#groups.setEphemeral(jid, seconds2);
+  setEphemeral = (jid, seconds3) => this.#groups.setEphemeral(jid, seconds3);
   updateParticipants = (jid, participants, action) => this.#groups.updateParticipants(jid, participants, action);
   setting = (jid, setting) => this.#groups.setting(jid, setting);
   setMemberAddMode = (jid, mode) => this.#groups.setMemberAddMode(jid, mode);
@@ -17658,14 +18628,19 @@ var Communities = class {
     ]);
     return parseGroup(res);
   }
-  /** Create a new group inside a community. */
-  async createGroup(subject, participants, communityJid) {
+  /**
+   * Create a new group inside a community. A sub-group is an ordinary group as far as creation goes, so
+   * it carries the same `member_share_group_history_mode` as `Groups.create`. The community itself
+   * (`create` above) does not: that stanza is the parent, and the server rejects the child there.
+   */
+  async createGroup(subject, participants, communityJid, shareHistoryMode = "all_member_share") {
     const res = await this.#query("@g.us", "set", [
       {
         tag: "create",
         attrs: { subject, key: generateMessageId("0@s.whatsapp.net") },
         content: [
           ...participants.map((jid) => ({ tag: "participant", attrs: { jid } })),
+          { tag: "member_share_group_history_mode", attrs: {}, content: shareHistoryMode },
           { tag: "linked_parent", attrs: { jid: communityJid } }
         ]
       }
@@ -17757,6 +18732,23 @@ var LidMap = class {
   #lidToPn = /* @__PURE__ */ new Map();
   /** Remember that these two JIDs (any device) are the same account. Returns true when it was new. */
   set(a, b) {
+    if (!this.#learn(a, b)) return false;
+    this.#save();
+    return true;
+  }
+  /**
+   * Learn many pairs at once and persist once. The primary pushes one pair per contact, and the map file is
+   * rewritten whole, so saving per pair would make a push of n contacts cost O(n^2) blocking disk I/O.
+   * Returns how many pairs were new.
+   */
+  setMany(pairs) {
+    let learned = 0;
+    for (const [a, b] of pairs) if (this.#learn(a, b)) learned++;
+    if (learned) this.#save();
+    return learned;
+  }
+  /** Update the in-memory maps only; the caller saves. */
+  #learn(a, b) {
     let pn;
     let lid;
     try {
@@ -17771,7 +18763,6 @@ var LidMap = class {
     if (!pn || !lid || this.#pnToLid.get(pn) === lid) return false;
     this.#pnToLid.set(pn, lid);
     this.#lidToPn.set(lid, pn);
-    this.#save();
     return true;
   }
   lidUser(pnUser) {
@@ -17837,7 +18828,7 @@ import {
   diffieHellman,
   hkdfSync as hkdfSync8,
   pbkdf2,
-  randomBytes as randomBytes10
+  randomBytes as randomBytes11
 } from "crypto";
 import { promisify } from "util";
 var pbkdf2Async = promisify(pbkdf2);
@@ -17847,7 +18838,7 @@ function generatePairingCode() {
   let value = 0;
   let bits = 0;
   let out = "";
-  for (const byte of randomBytes10(5)) {
+  for (const byte of randomBytes11(5)) {
     value = value << 8 | byte;
     bits += 8;
     while (bits >= 5) {
@@ -17910,8 +18901,8 @@ var ctr = (decrypt, data, key, iv) => {
   return Buffer.concat([c.update(data), c.final()]);
 };
 async function companionHello(creds, phoneNumber, code, browser = ["Windows", "Desktop"]) {
-  const salt = randomBytes10(32);
-  const iv = randomBytes10(16);
+  const salt = randomBytes11(32);
+  const iv = randomBytes11(16);
   const wrapped = Buffer.concat([
     salt,
     iv,
@@ -17965,12 +18956,12 @@ async function companionFinish(notification, creds, phoneNumber, code) {
     wrapped.subarray(32, 48)
   );
   const companionShared = sharedKey(creds.pairingEphemeralKey.privateKey, primaryEphemeral);
-  const random = randomBytes10(32);
-  const salt = randomBytes10(32);
+  const random = randomBytes11(32);
+  const salt = randomBytes11(32);
   const bundleKey = Buffer.from(
     hkdfSync8("sha256", companionShared, salt, "link_code_pairing_key_bundle_encryption_key", 32)
   );
-  const iv = randomBytes10(12);
+  const iv = randomBytes11(12);
   const gcm = createCipheriv4("aes-256-gcm", bundleKey, iv);
   const body = Buffer.concat([
     gcm.update(Buffer.concat([creds.signedIdentityKey.publicKey, primaryIdentity, random])),
@@ -18021,7 +19012,7 @@ async function companionFinish(notification, creds, phoneNumber, code) {
 // src/client/features/chat/history.ts
 import { inflateSync } from "zlib";
 var MAX_INFLATED_BYTES = 512 * 1024 * 1024;
-var num2 = (v) => v === void 0 || v === null || v === "" ? void 0 : Number(v);
+var num4 = (v) => v === void 0 || v === null || v === "" ? void 0 : Number(v);
 function parseHistory(compressed) {
   const inflated = inflateSync(compressed, { maxOutputLength: MAX_INFLATED_BYTES });
   const T = protoType("HistorySync");
@@ -18039,8 +19030,8 @@ function parseHistory(compressed) {
             ...w["key"].participant && { participant: w["key"].participant }
           },
           ...w["message"] && { message: w["message"] },
-          ...num2(w["messageTimestamp"]) !== void 0 && {
-            timestamp: num2(w["messageTimestamp"])
+          ...num4(w["messageTimestamp"]) !== void 0 && {
+            timestamp: num4(w["messageTimestamp"])
           },
           ...w["pushName"] && { pushName: w["pushName"] },
           ...w["messageStubType"] && { stubType: w["messageStubType"] },
@@ -18050,14 +19041,14 @@ function parseHistory(compressed) {
           ...w["userReceipt"]?.length && {
             userReceipts: w["userReceipt"].filter((r) => r.userJid).map((r) => ({
               userJid: r.userJid,
-              ...num2(r.receiptTimestamp) !== void 0 && {
-                receiptTimestamp: num2(r.receiptTimestamp)
+              ...num4(r.receiptTimestamp) !== void 0 && {
+                receiptTimestamp: num4(r.receiptTimestamp)
               },
-              ...num2(r.readTimestamp) !== void 0 && {
-                readTimestamp: num2(r.readTimestamp)
+              ...num4(r.readTimestamp) !== void 0 && {
+                readTimestamp: num4(r.readTimestamp)
               },
-              ...num2(r.playedTimestamp) !== void 0 && {
-                playedTimestamp: num2(r.playedTimestamp)
+              ...num4(r.playedTimestamp) !== void 0 && {
+                playedTimestamp: num4(r.playedTimestamp)
               },
               ...r.pendingDeviceJid?.length && { pendingDeviceJid: r.pendingDeviceJid },
               ...r.deliveredDeviceJid?.length && {
@@ -18075,8 +19066,8 @@ function parseHistory(compressed) {
                   Buffer.from(w["scheduledMessageMetadata"].revealKey, "base64")
                 )
               },
-              ...num2(w["scheduledMessageMetadata"].scheduledTime) !== void 0 && {
-                scheduledTime: num2(w["scheduledMessageMetadata"].scheduledTime)
+              ...num4(w["scheduledMessageMetadata"].scheduledTime) !== void 0 && {
+                scheduledTime: num4(w["scheduledMessageMetadata"].scheduledTime)
               }
             }
           }
@@ -18087,25 +19078,25 @@ function parseHistory(compressed) {
       id: c["id"],
       ...c["name"] && { name: c["name"] },
       ...c["unreadCount"] !== void 0 && { unreadCount: Number(c["unreadCount"]) },
-      ...num2(c["unreadReplyToMyMessageCount"]) !== void 0 && {
-        unreadReplyToMyMessageCount: num2(c["unreadReplyToMyMessageCount"])
+      ...num4(c["unreadReplyToMyMessageCount"]) !== void 0 && {
+        unreadReplyToMyMessageCount: num4(c["unreadReplyToMyMessageCount"])
       },
-      ...num2(c["conversationTimestamp"]) !== void 0 && {
-        conversationTimestamp: num2(c["conversationTimestamp"])
+      ...num4(c["conversationTimestamp"]) !== void 0 && {
+        conversationTimestamp: num4(c["conversationTimestamp"])
       },
       ...c["archived"] !== void 0 && { archived: Boolean(c["archived"]) },
-      ...num2(c["pinned"]) !== void 0 && { pinned: num2(c["pinned"]) > 0 },
-      ...num2(c["muteEndTime"]) !== void 0 && { muteEndTime: num2(c["muteEndTime"]) },
-      ...num2(c["ephemeralExpiration"]) !== void 0 && {
-        ephemeralExpiration: num2(c["ephemeralExpiration"])
+      ...num4(c["pinned"]) !== void 0 && { pinned: num4(c["pinned"]) > 0 },
+      ...num4(c["muteEndTime"]) !== void 0 && { muteEndTime: num4(c["muteEndTime"]) },
+      ...num4(c["ephemeralExpiration"]) !== void 0 && {
+        ephemeralExpiration: num4(c["ephemeralExpiration"])
       },
       messages
     };
   });
   return {
     syncType: String(h["syncType"] ?? "UNKNOWN"),
-    ...num2(h["progress"]) !== void 0 && { progress: num2(h["progress"]) },
-    ...num2(h["chunkOrder"]) !== void 0 && { chunkOrder: num2(h["chunkOrder"]) },
+    ...num4(h["progress"]) !== void 0 && { progress: num4(h["progress"]) },
+    ...num4(h["chunkOrder"]) !== void 0 && { chunkOrder: num4(h["chunkOrder"]) },
     chats,
     pushNames: (h["pushnames"] ?? []).filter((p) => p.id && p.pushname).map((p) => ({ id: p.id, name: p.pushname })),
     lidMappings: (h["phoneNumberToLidMappings"] ?? []).filter((m) => m.lidJid && m.pnJid).map((m) => ({ lid: m.lidJid, pn: m.pnJid })),
@@ -18121,6 +19112,27 @@ async function loadHistory(n, download = downloadMedia) {
     ...chunk,
     ...n.progress !== void 0 && chunk.progress === void 0 && { progress: n.progress },
     ...n.chunkOrder !== void 0 && chunk.chunkOrder === void 0 && { chunkOrder: n.chunkOrder }
+  };
+}
+function fullHistorySyncRequest(id, historySyncConfig, opts = {}) {
+  const { fromTimestamp = 0, durationDays = 0 } = opts;
+  for (const [name, v] of [
+    ["fromTimestamp", fromTimestamp],
+    ["durationDays", durationDays]
+  ])
+    if (!Number.isSafeInteger(v) || v < 0) throw new Error(`${name} must be a non-negative integer`);
+  return {
+    peerDataOperationRequestType: "FULL_HISTORY_SYNC_ON_DEMAND",
+    fullHistorySyncOnDemandRequest: {
+      requestMetadata: { requestId: id },
+      historySyncConfig,
+      ...(fromTimestamp > 0 || durationDays > 0) && {
+        fullHistorySyncOnDemandConfig: {
+          ...fromTimestamp > 0 && { historyFromTimestamp: fromTimestamp },
+          ...durationDays > 0 && { historyDurationDays: durationDays }
+        }
+      }
+    }
   };
 }
 
@@ -18228,14 +19240,14 @@ function parseNewsletter(raw) {
   const t = r["thread_metadata"] ?? {};
   const v = r["viewer_metadata"] ?? {};
   const upper = (x) => String(x ?? "").toUpperCase();
-  const num3 = (x) => x === void 0 || x === null ? void 0 : parseInt(String(x), 10);
+  const num5 = (x) => x === void 0 || x === null ? void 0 : parseInt(String(x), 10);
   return {
     id: r["id"],
     ...t["name"]?.text !== void 0 && { name: t["name"].text },
     ...t["description"]?.text !== void 0 && { description: t["description"].text },
     ...t["invite"] && { invite: t["invite"] },
-    ...num3(t["creation_time"]) !== void 0 && { creationTime: num3(t["creation_time"]) },
-    ...num3(t["subscribers_count"]) !== void 0 && { subscribers: num3(t["subscribers_count"]) },
+    ...num5(t["creation_time"]) !== void 0 && { creationTime: num5(t["creation_time"]) },
+    ...num5(t["subscribers_count"]) !== void 0 && { subscribers: num5(t["subscribers_count"]) },
     ...t["verification"] && { verification: t["verification"] },
     ...t["picture"]?.direct_path && { pictureDirectPath: t["picture"].direct_path },
     ...v["mute"] !== void 0 && { muted: upper(v["mute"]) === "ON" },
@@ -18444,11 +19456,11 @@ var Newsletters = class {
   );
   // ---- posts ----
   /** Pin a post for `seconds` (default one day). `serverId` is the post's number. */
-  async pinMessage(jid, serverId, seconds2 = 86400) {
+  async pinMessage(jid, serverId, seconds3 = 86400) {
     await this.request({
       tag: "iq",
       attrs: { id: this.nextId(), type: "set", xmlns: "newsletter", to: jid },
-      content: [{ tag: "pin", attrs: { server_id: String(serverId), duration: String(seconds2) } }]
+      content: [{ tag: "pin", attrs: { server_id: String(serverId), duration: String(seconds3) } }]
     });
   }
   async unpinMessage(jid, serverId) {
@@ -18839,6 +19851,40 @@ function parseBlocklistNotification(node) {
     })
   };
 }
+function parseDevicesNotification(node) {
+  const dev = node.tag === "devices" ? node : kids6(node, "devices")[0];
+  if (!dev) return void 0;
+  const devices = kids6(dev, "device").map((d) => ({
+    jid: d.attrs["jid"] ?? "",
+    ...d.attrs["key-index"] && { keyIndex: Number(d.attrs["key-index"]) }
+  })).filter((d) => {
+    if (!d.jid) return false;
+    try {
+      jidDecode(d.jid);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  if (!devices.length && !dev.attrs["dhash"]) return void 0;
+  return {
+    jid: node.attrs["from"] ?? devices[0]?.jid ?? "",
+    ...dev.attrs["dhash"] && { dhash: dev.attrs["dhash"] },
+    devices,
+    ...node.attrs["t"] && { timestamp: Number(node.attrs["t"]) }
+  };
+}
+function parseBusinessNotification(node) {
+  const vn = kids6(node, "verified_name")[0];
+  const jid = vn?.attrs["jid"] ?? node.attrs["from"];
+  if (!jid) return void 0;
+  return {
+    jid,
+    ...vn?.attrs["verified_level"] && { verifiedLevel: vn.attrs["verified_level"] },
+    ...vn?.attrs["serial"] && { serial: vn.attrs["serial"] },
+    ...node.attrs["t"] && { timestamp: Number(node.attrs["t"]) }
+  };
+}
 function parseContactsNotification(node) {
   const child4 = kids6(node)[0];
   if (!child4) return void 0;
@@ -18949,12 +19995,12 @@ var Account = class {
 };
 
 // src/client/features/message/media-retry.ts
-import { createCipheriv as createCipheriv5, createDecipheriv as createDecipheriv7, hkdfSync as hkdfSync9, randomBytes as randomBytes11 } from "crypto";
+import { createCipheriv as createCipheriv5, createDecipheriv as createDecipheriv7, hkdfSync as hkdfSync9, randomBytes as randomBytes12 } from "crypto";
 var retryKey = (mediaKey) => Buffer.from(
   hkdfSync9("sha256", mediaKey, Buffer.alloc(0), "WhatsApp Media Retry Notification", 32)
 );
 function mediaRetryRequest(key, mediaKey, meId) {
-  const iv = randomBytes11(12);
+  const iv = randomBytes12(12);
   const c = createCipheriv5("aes-256-gcm", retryKey(mediaKey), iv);
   c.setAAD(Buffer.from(key.id));
   const body = Buffer.concat([
@@ -19015,7 +20061,12 @@ function decryptMediaRetry(media, mediaKey, msgId) {
   const plain = Buffer.concat([d.update(buf.subarray(0, buf.length - 16)), d.final()]);
   const t = protoType("MediaRetryNotification");
   const n = t.toObject(t.decode(plain), { enums: String });
-  return { result: n.result ?? "GENERAL_ERROR", ...n.directPath && { directPath: n.directPath } };
+  return {
+    result: n.result ?? "GENERAL_ERROR",
+    ...n.directPath && { directPath: n.directPath },
+    // Copied out of protobufjs's Buffer, and left absent (not undefined) when the phone sent none.
+    ...n.messageSecret?.length && { messageSecret: new Uint8Array(n.messageSecret) }
+  };
 }
 
 // src/client/features/message/sticker-pack.ts
@@ -19476,19 +20527,19 @@ var Business = class {
     const limits = find("limits");
     const frame = find("timeframe");
     if (!limits) return null;
-    const num3 = (n, key) => {
+    const num5 = (n, key) => {
       const child4 = kids10(n, key)[0]?.content;
       const raw = n?.attrs[key] ?? (typeof child4 === "string" ? child4 : child4 && Buffer.from(child4).toString());
       return parseInt(raw ?? "0", 10) || 0;
     };
     const flag = limits.attrs["is_heavy_sender"] ?? "";
     return {
-      messagesLeft: num3(limits, "messages_left"),
-      totalLimit: num3(limits, "total_limit"),
+      messagesLeft: num5(limits, "messages_left"),
+      totalLimit: num5(limits, "total_limit"),
       isHeavySender: flag === "true",
-      startTs: num3(frame, "start_ts_s"),
-      endTs: num3(frame, "end_ts_s"),
-      resetTs: num3(frame, "reset_ts_s")
+      startTs: num5(frame, "start_ts_s"),
+      endTs: num5(frame, "end_ts_s"),
+      resetTs: num5(frame, "reset_ts_s")
     };
   }
 };
@@ -19641,8 +20692,8 @@ var iq = (xmlns, type, content) => ({
   attrs: { to: "s.whatsapp.net", xmlns, type },
   ...content && { content }
 });
-var defaultDisappearingNode = (seconds2) => iq("disappearing_mode", "set", [
-  { tag: "disappearing_mode", attrs: { duration: String(seconds2) } }
+var defaultDisappearingNode = (seconds3) => iq("disappearing_mode", "set", [
+  { tag: "disappearing_mode", attrs: { duration: String(seconds3) } }
 ]);
 var Privacy = class {
   constructor(request, mex) {
@@ -19676,8 +20727,8 @@ var Privacy = class {
     "xwa2_privacy_contact_list_update"
   );
   /** Default disappearing-messages timer for new chats, in seconds (0 = off). */
-  async setDefaultDisappearing(seconds2) {
-    await this.request(defaultDisappearingNode(seconds2));
+  async setDefaultDisappearing(seconds3) {
+    await this.request(defaultDisappearingNode(seconds3));
   }
   // ---- blocking and push settings (plain stanzas) ----
   async blockingStatus() {
@@ -19892,7 +20943,7 @@ function forward(message, score = 1) {
 }
 
 // src/client/features/call/calls.ts
-import { randomBytes as randomBytes12 } from "crypto";
+import { randomBytes as randomBytes13 } from "crypto";
 var CAPABILITY_OFFER = Uint8Array.from([1, 5, 247, 9, 224, 187, 19]);
 var CAPABILITY_VIDEO_OFFER = Uint8Array.from([1, 5, 247, 9, 224, 187, 83]);
 var CAPABILITY_PREACCEPT = Uint8Array.from([1, 5, 247, 9, 224, 187, 7]);
@@ -19900,7 +20951,7 @@ var noMlow = (b) => Uint8Array.from(b, (v, i) => i === 5 ? v & 127 : v);
 var CAPABILITY_STANDARD_OPUS_OFFER = noMlow(CAPABILITY_OFFER);
 var CAPABILITY_STANDARD_OPUS_VIDEO_OFFER = noMlow(CAPABILITY_VIDEO_OFFER);
 var CAPABILITY_STANDARD_OPUS_PREACCEPT = noMlow(CAPABILITY_PREACCEPT);
-var newCallId = () => "00" + randomBytes12(15).toString("hex");
+var newCallId = () => "00" + randomBytes13(15).toString("hex");
 var wrap = (to, id, action) => ({
   tag: "call",
   attrs: { to, ...id && { id } },
@@ -20296,6 +21347,28 @@ function signatureOf(m) {
   const text5 = b["text"] ?? b["caption"] ?? b["name"];
   return `${field}:${typeof text5 === "string" ? text5 : ""}`;
 }
+function simulatedTextContent(text5) {
+  const now = Math.floor(Date.now() / 1e3);
+  const messageContextInfo = {
+    deviceListMetadata: {
+      senderKeyHash: randomBytes14(8).toString("base64"),
+      senderTimestamp: String(now),
+      recipientKeyHash: randomBytes14(8).toString("base64"),
+      recipientTimestamp: String(now)
+    },
+    deviceListMetadataVersion: 2,
+    messageSecret: randomBytes14(32).toString("base64")
+  };
+  const url = findUrl(text5);
+  return url ? { extendedTextMessage: { text: text5, matchedText: url, previewType: "NONE" }, messageContextInfo } : { conversation: text5, messageContextInfo };
+}
+function simulatedReceipts(from, id, nowSeconds) {
+  const key = { remoteJid: from, id, fromMe: false };
+  return [
+    ...buildReceipts([key], void 0, nowSeconds),
+    ...buildReceipts([key], "read", nowSeconds)
+  ];
+}
 var KEEP_ALIVE_INTERVAL_MIN_MS = 15e3;
 var KEEP_ALIVE_INTERVAL_MAX_MS = 3e4;
 var KEEP_ALIVE_SKIP_IF_RECENT_MS = KEEP_ALIVE_INTERVAL_MIN_MS;
@@ -20463,19 +21536,47 @@ var Client = class {
    * side - a genuinely received message already reads as `fromMe: false` by default (see `serialize()`),
    * so building and emitting a normal-looking incoming message is the entire trick.
    *
+   * It always tells the server the message arrived and was read, so the fake is indistinguishable from a
+   * real receive on the wire: the delivery receipt a real arrival sends (double tick) and then the read
+   * receipt (blue ticks / `t`). These are real `<receipt>`s to `from` for the fabricated id - they only
+   * mean anything against a target whose message id this really is (your own test account, a device you
+   * control); a peer that never sent this id ignores them. Fired detached, so the method stays synchronous.
+   *
+   * A string is wrapped the way a real client would: a plain line becomes a bare `conversation`, but a
+   * line that contains a link becomes an `extendedTextMessage` (the shape a real send with a link uses).
+   * Either way it carries a `messageContextInfo` with `deviceListMetadata`, so the stored/emitted proto
+   * matches a genuine receive rather than a bare `{ conversation }`. The id is in the incoming-message
+   * format (random uppercase hex), not our own `3EB0…` send id, and `pushName` sets the sender's display
+   * name. Pass a full content object to bypass all of this.
+   *
    * Not for groups, same restriction the original mod enforces: a fabricated `participant` can collide
    * with real membership-list validation if this ever gets mixed into real group state.
    */
-  simulateIncomingMessage(from, content) {
+  simulateIncomingMessage(from, content, opts = {}) {
     if (isJidGroup(from)) throw new Error("simulateIncomingMessage: not for groups");
     const decoded = {
-      id: generateMessageId(this.#creds.me?.id ?? from),
+      // Real incoming ids are uppercase hex (the mobile app's `AC…`/`A5…` family), not the `3EB0…`
+      // shape `generateMessageId` makes for our own sends - using that would mark the fake as self-sent.
+      id: randomBytes14(16).toString("hex").toUpperCase(),
       from,
-      message: typeof content === "string" ? { conversation: content } : content,
-      timestamp: Math.floor(Date.now() / 1e3)
+      message: typeof content === "string" ? simulatedTextContent(content) : content,
+      timestamp: Math.floor(Date.now() / 1e3),
+      ...opts.pushName && { pushName: opts.pushName }
     };
     this.#events.emit("message", decoded);
+    void this.sendSimulatedReceipts(from, decoded.id).catch(
+      (e) => this.logger.event("simulate.receipt-failed", e)
+    );
     return decoded;
+  }
+  /**
+   * Send the delivery then the read receipt for a fabricated incoming message. Its own method so a test can
+   * observe which id the simulation addresses without a live connection.
+   * @internal
+   */
+  async sendSimulatedReceipts(from, id) {
+    const { receiver } = await this.#live();
+    for (const n of simulatedReceipts(from, id, Math.floor(Date.now() / 1e3))) receiver.sendNode(n);
   }
   /** React to a message with an emoji (empty string removes the reaction). */
   async react(key, emoji) {
@@ -20627,10 +21728,10 @@ var Client = class {
    * shape WhatsApp sends. `data.sticker` is the WebP; `data.audio` the sound (e.g. Opus/OGG).
    */
   async sendAudioSticker(to, data, opts = {}) {
-    const { stickerMetadata, stickerConvert, emojis, seconds: seconds2, fields, ...rest } = opts;
+    const { stickerMetadata, stickerConvert, emojis, seconds: seconds3, fields, ...rest } = opts;
     const audioEnc = encryptMedia(await toBytes(data.audio), "audio");
     const audioUp = await uploadMedia(await this.#getMediaConn(), "audio", audioEnc, fetch);
-    const audioMessage = mediaMessage("audio", audioEnc, audioUp, { seconds: seconds2 }).message["audioMessage"];
+    const audioMessage = mediaMessage("audio", audioEnc, audioUp, { seconds: seconds3 }).message["audioMessage"];
     const stickerBytes = await this.#stickerBytes(data.sticker, { stickerMetadata, stickerConvert });
     return this.sendMedia(
       to,
@@ -20785,6 +21886,29 @@ var Client = class {
       return downloadMedia(again.ref, again.type, void 0, extraHosts);
     }
   }
+  /**
+   * Download, decrypt and validate the group history a member shared with us (`message.messageHistoryBundle` of
+   * a received message, normally handled for you and delivered as `history.group`). Rejects with a
+   * `GroupHistoryRejectedError` (`reason` says why) for a bundle that is not for us, not from a member allowed to
+   * share, or malformed; entries that fail a per-message check are left out and listed in `skipped`.
+   */
+  async readGroupHistory(m) {
+    const me = this.#creds.me;
+    return loadGroupHistory(
+      {
+        message: m.message,
+        group: m.from,
+        sender: m.participant ?? "",
+        bundleId: m.id,
+        ...m.timestamp !== void 0 && { timestamp: m.timestamp },
+        me: [me?.id, me?.lid].filter((x) => !!x)
+      },
+      {
+        group: (jid) => this.groups.metadata(jid),
+        download: (ref, type) => downloadMedia(ref, type, void 0, this.#options.additionalMediaHosts ?? [])
+      }
+    );
+  }
   /** Download a message's own thumbnail (a link preview's picture, or a media message's small preview) -
    * independent of, and usually much smaller than, its main attachment. Most link-preview thumbnails are
    * unencrypted. */
@@ -20829,6 +21953,8 @@ var Client = class {
     if (!key.fromMe) throw new Error("can only delete media from a message we sent ourselves");
     const m = mediaOf(message);
     if (!m) throw new Error("message carries no deletable media");
+    if (!isUploadableMedia(m.type))
+      throw new Error("only media we uploaded ourselves can be deleted");
     if (!m.ref.directPath || !m.ref.fileEncSha256)
       throw new Error(
         "media has no directPath/fileEncSha256 to delete by (a channel post strips both)"
@@ -20840,14 +21966,17 @@ var Client = class {
       m.ref.fileEncSha256
     );
   }
-  async #peerDataOperation(request) {
+  async #peerDataOperation(request, id) {
     const { sender } = await this.#live();
-    return sender.sendPeerMessage({
-      protocolMessage: {
-        type: "PEER_DATA_OPERATION_REQUEST_MESSAGE",
-        peerDataOperationRequestMessage: request
-      }
-    });
+    return sender.sendPeerMessage(
+      {
+        protocolMessage: {
+          type: "PEER_DATA_OPERATION_REQUEST_MESSAGE",
+          peerDataOperationRequestMessage: request
+        }
+      },
+      id
+    );
   }
   /**
    * Send a sticker pack: WebP stickers (512x512, up to 60), a WebP cover and a JPEG thumbnail. The recipient
@@ -20862,7 +21991,7 @@ var Client = class {
       toBytes(pack.thumbnail)
     ]);
     const zip = createStickerPackZip(packId, stickers, cover);
-    const mediaKey = randomBytes13(32);
+    const mediaKey = randomBytes14(32);
     const encZip = encryptMedia(zip.zip, "sticker-pack", mediaKey);
     const encThumb = encryptMedia(thumbnail, "sticker-pack-thumbnail", mediaKey);
     const conn = await this.#getMediaConn();
@@ -20904,7 +22033,8 @@ var Client = class {
    * Edit an event card's details. `key` is the card's key and `creator` who sent it (the card must have been
    * received here, because its secret is needed). The delivery stanza for this needs `type="event"`, `edit="1"`
    * and a `<meta event_type="edit"/>` child - omitting any of them is accepted by the server but the WhatsApp
-   * app silently ignores the edit, so this builds that shape rather than leaving it to the caller.
+   * app silently ignores the edit. The sender derives all three from the `EVENT_EDIT` envelope itself, on the
+   * first send and on a retry resend alike.
    */
   async editEvent(key, creator, o) {
     const { sender, receiver } = await this.#live();
@@ -20924,11 +22054,7 @@ var Client = class {
           creator.endsWith("@lid") && this.#creds.me?.lid ? this.#creds.me.lid : me
         ),
         secret
-      }),
-      {
-        stanzaAttrs: { type: "event", edit: "1" },
-        extraNodes: [{ tag: "meta", attrs: { event_type: "edit" } }]
-      }
+      })
     );
   }
   /**
@@ -20996,6 +22122,24 @@ var Client = class {
     }
   });
   /**
+   * Ask the phone for a full history sync (as after linking), optionally bounded to a time window:
+   * `fromTimestamp` (unix seconds) and/or `durationDays`; leave both out (or 0) to let the phone decide.
+   * Resolves with the request id, which the phone's answer echoes in `history.full-sync-response`
+   * (`responseCode`); pass your own `requestId` to know it before sending, as the answer can beat this
+   * promise. The history itself arrives as ordinary `history` chunks if the phone agrees.
+   */
+  async requestFullHistorySync(opts = {}) {
+    const { requestId } = opts;
+    if (requestId !== void 0 && !requestId) throw new Error("requestId must not be empty");
+    fullHistorySyncRequest(requestId ?? "", {}, opts);
+    const { meId } = await this.#live();
+    const id = requestId ?? generateMessageId(meId);
+    return this.#peerDataOperation(
+      fullHistorySyncRequest(id, historySyncConfigOf(this.#config), opts),
+      id
+    );
+  }
+  /**
    * Ask the phone to send a message again that arrived undecryptable ("Waiting for this message").
    * The answer arrives as a `message.resent` event.
    */
@@ -21005,7 +22149,9 @@ var Client = class {
   });
   /**
    * Ask the phone that sent a media message to upload it again (the file expired on WhatsApp's servers).
-   * Returns the message with the new `directPath`, ready for `downloadMedia`.
+   * Returns the message with the new `directPath`, ready for `downloadMedia`. Its media is marked as
+   * re-uploaded, so the original `fileEncSha256` (which describes the expired upload) is no longer enforced;
+   * the media-key MAC and `fileSha256` still are.
    */
   async updateMediaMessage(key, message, timeoutMs = 3e4) {
     const m = mediaOf(message);
@@ -21045,18 +22191,13 @@ var Client = class {
     const r = await answer;
     if (r.result !== "SUCCESS" || !r.directPath)
       throw new Error(`media re-upload failed on the phone (${r.result})`);
-    const field = Object.keys(message).find((k) => {
-      const v = message[k];
-      return typeof v === "object" && v !== null && "mediaKey" in v;
-    });
-    return {
-      ...message,
-      [field]: {
-        ...message[field],
-        directPath: r.directPath,
-        url: `https://${MEDIA_HOST}${r.directPath}`
-      }
-    };
+    const fresh = markReuploaded(
+      message,
+      r.directPath,
+      `https://${MEDIA_HOST}${r.directPath}`
+    );
+    if (!fresh) throw new Error("message carries no media");
+    return fresh;
   }
   /** Mark messages as read (`read-self` keeps read receipts private). */
   async markRead(keys, type = "read") {
@@ -21191,6 +22332,16 @@ var Client = class {
     if (!this.#appState) throw new Error("not connected");
     await this.#appState.push(p.collection, [toOutgoing(p)]);
   }
+  /** Several planned mutations of one collection in a single app-state patch. */
+  async #pushAll(ps) {
+    const first = ps[0];
+    if (!first) return;
+    if (ps.some((p) => p.collection !== first.collection))
+      throw new Error("one app-state patch cannot span several collections");
+    await this.#live();
+    if (!this.#appState) throw new Error("not connected");
+    await this.#appState.push(first.collection, ps.map(toOutgoing));
+  }
   /** Archive / unarchive a chat on all devices. */
   archiveChat = (jid, archived = true, last) => this.#push(archive(jid, archived, last));
   /** Mute until the given unix-millisecond time (`-1` = forever), or `null` to unmute. */
@@ -21203,7 +22354,7 @@ var Client = class {
   /** Hide a contact's statuses (or show them again). */
   muteContactStatus = (jid, muted = true) => this.#push(muteStatus(jid, muted));
   /** Business quick replies ("/shortcut"): create or change one, or delete it with the timestamp it was made with. */
-  setQuickReply = (q) => this.#push(quickReply2(q));
+  setQuickReply = (q) => this.#push(quickReply(q));
   /** Order of the labels in the list (numeric label ids). */
   reorderLabels = (ids) => this.#push(reorderLabels(ids));
   /** Settings of the whole account kept in app state: previews off, relay all calls, private processing. */
@@ -21230,10 +22381,35 @@ var Client = class {
     this.setName(name);
   }
   addLabel = (l) => this.#push(addLabel(l));
+  /** Create a custom chat list (a filter pill in the chat list). `id` is the account-wide upsert key. */
+  customChatList = (id, name, extra) => this.#push(customChatList(id, name, extra));
   labelChat = (jid, labelId, labeled = true) => this.#push(labelChat(jid, labelId, labeled));
+  /**
+   * Tie several chats to labels (or take them off) in ONE app-state patch, instead of one patch per chat.
+   * Two changes for the same chat and label are rejected before anything is sent. If the connection drops
+   * mid-send the patch may or may not have reached the phone: read `getChatLabels()` back (after a
+   * `resyncAppState(['regular'])`) before retrying.
+   */
+  labelChats = async (changes) => this.#pushAll(labelChats(changes));
+  /**
+   * The custom chat labels and which chats carry them, as last synced from the phone. Persisted next to the
+   * app-state collection, so it survives restarts. Check `syncState` first: `uninitialized` means no
+   * trustworthy copy exists yet (call `rebuildChatLabels()`), `partial` that a rebuild did not finish or the
+   * collection failed its integrity check, `synced` that the lists are current. Needs a live connection,
+   * like the other app-state calls.
+   */
+  getChatLabels() {
+    if (!this.#appState) throw new Error("not connected");
+    return this.#appState.labels();
+  }
+  /** Download the `regular` app-state collection from scratch and return the rebuilt chat labels. */
+  async rebuildChatLabels() {
+    await this.resyncAppState(["regular"], { fromScratch: true });
+    return this.getChatLabels();
+  }
   labelMessage = (jid, labelId, messageId, labeled = true) => this.#push(labelMessage(jid, labelId, messageId, labeled));
   /** Default disappearing-messages timer for a 1:1 chat, in seconds (0 = off). */
-  setChatEphemeral = (jid, seconds2) => this.#push(chatEphemeral(jid, seconds2));
+  setChatEphemeral = (jid, seconds3) => this.#push(chatEphemeral(jid, seconds3));
   /** Communities: create, link sub-groups, deactivate (members/settings: use `groups` with the community JID). */
   communities = new Communities(
     async (node) => (await this.#live()).receiver.request(node),
@@ -21415,6 +22591,12 @@ var Client = class {
   setGroupMemberAddMode = (jid, mode) => this.groups.setMemberAddMode(jid, mode);
   /** Group permission "Send message history" (members may send past messages to new members). */
   setGroupShareHistory = (jid, mode) => setGroupProperty(this.mex, jid, "member_share_group_history_mode", mode.toUpperCase());
+  /**
+   * Whether a new/non-admin member of a group can see messages sent before they joined
+   * (`group_history_toggle` app-state action; distinct from {@link setGroupShareHistory}, which says who
+   * may send that history once this is on). Needs a live connection, like the other app-state calls.
+   */
+  setGroupHistoryEnabled = (jid, enabled = true) => this.#push(groupHistoryToggle(jid, enabled));
   /** Our "member tag" in a group (shown next to the name; empty string removes it). */
   async setMemberLabel(groupJid, label) {
     const { sender } = await this.#live();
@@ -21436,14 +22618,14 @@ var Client = class {
     });
   }
   /** Pin a message in its chat for `seconds` (default 24 hours; 7 days = 604800, 30 days = 2592000). */
-  async pinMessage(key, seconds2 = 86400) {
+  async pinMessage(key, seconds3 = 86400) {
     return this.sendMessage(
       key.remoteJid,
       {
         pinInChatMessage: { key, type: "PIN_FOR_ALL", senderTimestampMs: Date.now() },
         messageContextInfo: {
-          messageSecret: randomBytes13(32),
-          messageAddOnDurationInSecs: seconds2,
+          messageSecret: randomBytes14(32),
+          messageAddOnDurationInSecs: seconds3,
           messageAddOnExpiryType: "STATIC"
         }
       },
@@ -21456,7 +22638,7 @@ var Client = class {
       {
         pinInChatMessage: { key, type: "UNPIN_FOR_ALL", senderTimestampMs: Date.now() },
         messageContextInfo: {
-          messageSecret: randomBytes13(32),
+          messageSecret: randomBytes14(32),
           messageAddOnDurationInSecs: 0,
           messageAddOnExpiryType: "STATIC"
         }
@@ -21631,7 +22813,7 @@ var Client = class {
     const devices = await sender.getDevices([peer]);
     const ring = devices.map((d) => d.jid);
     if (!ring.length) throw new Error(`no devices found for ${peer}`);
-    const callKey = new Uint8Array(randomBytes13(32));
+    const callKey = new Uint8Array(randomBytes14(32));
     const keys = await sender.encryptForDevices(ring, { call: { callKey } });
     if (!keys.length) throw new Error("could not encrypt the call key for any device");
     const callId = newCallId();
@@ -22413,7 +23595,7 @@ var Client = class {
     if (state.direction !== "outgoing" || !summary.transaction_id) return;
     if (state.epochTx !== void 0 && state.epochTx >= summary.transaction_id) return;
     const { sender, receiver } = await this.#live();
-    const raw = new Uint8Array(randomBytes13(32));
+    const raw = new Uint8Array(randomBytes14(32));
     const recipients = summary.epoch_recipients.filter(
       (j) => state.members?.has(j.replace(/:\d+@/, "@"))
     );
@@ -22565,7 +23747,7 @@ var Client = class {
     const { receiver } = await this.#live();
     const res = await receiver.request(buildReport(kind, jid, receiver.nextId(), o));
     const id = reportId(res);
-    return id ? { reportId: id } : {};
+    return { ...id && { reportId: id }, response: res };
   }
   /**
    * Report a user to WhatsApp, as "Report" in the contact menu does. The latest 5 messages of the chat go along as
@@ -22782,6 +23964,7 @@ var Client = class {
     this.#www.invalidate();
     clearTimeout(this.#qrTimer);
     clearTimeout(this.#keepAlive);
+    this.#receiver?.failPending(new ConnectionClosedError());
     this.#receiver = void 0;
     this.#sender = void 0;
     this.#appState = void 0;
@@ -23120,6 +24303,20 @@ var Client = class {
           }
         });
         this.#events.emit("message", m);
+        if (m.from.endsWith("@g.us") && m.message["messageHistoryBundle"])
+          void this.readGroupHistory(m).then((h) => {
+            this.logger.event("history.group", {
+              group: h.group,
+              messages: h.messages.length,
+              skipped: h.skipped.length
+            });
+            this.#events.emit("history.group", h);
+          }).catch(
+            (error) => this.logger.event(
+              error instanceof GroupHistoryRejectedError ? "history.group.rejected" : "history.group.error",
+              error instanceof GroupHistoryRejectedError ? { reason: error.reason, group: m.from } : error
+            )
+          );
       },
       onHistory: (n) => {
         void loadHistory(n).then((chunk) => {
@@ -23202,6 +24399,7 @@ var Client = class {
             ...w.messageTimestamp !== void 0 && { timestamp: Number(w.messageTimestamp) }
           });
       },
+      onFullHistorySyncResponse: (r) => this.#events.emit("history.full-sync-response", r),
       onAppStateKeys: (keys) => {
         this.#appState?.addKeys(keys);
         void this.#appState?.sync();
@@ -23263,6 +24461,14 @@ var Client = class {
           const n = parseNewsletterLiveUpdate(node);
           if (n) this.#events.emit("newsletter.live-update", n);
         }
+        if (type === "devices") {
+          const d = parseDevicesNotification(node);
+          if (d) this.#events.emit("devices.update", d);
+        }
+        if (type === "business") {
+          const b = parseBusinessNotification(node);
+          if (b) this.#events.emit("contact.business", b);
+        }
         if (type === "account_sync") {
           const from = node.attrs["from"];
           const isOwn = (() => {
@@ -23278,6 +24484,10 @@ var Client = class {
             (Array.isArray(node.content) ? node.content : []).map((c) => c.tag)
           );
           if (isOwn) {
+            if (childTags.has("devices")) {
+              const d = parseDevicesNotification(node);
+              if (d) this.#events.emit("devices.update", d);
+            }
             if (childTags.has("picture"))
               this.#events.emit("self.picture", {
                 ...node.attrs["t"] && { timestamp: Number(node.attrs["t"]) }
@@ -23303,7 +24513,9 @@ var Client = class {
       request: (n) => receiver.request(n),
       logger: this.logger,
       onEvent: (e) => this.#onAppState(e),
+      onLabels: (view) => this.#events.emit("labels.update", view),
       onMissingKeys: (ids) => {
+        if (this.#receiver !== receiver) return;
         void this.#sender?.sendPeerMessage({
           protocolMessage: {
             type: "APP_STATE_SYNC_KEY_REQUEST",
@@ -23410,10 +24622,10 @@ export {
   isJidNewsletter,
   vcardFor,
   pollOptionHash,
+  ConnectionClosedError,
   AntiBanError,
   ANTIBAN_DEFAULTS,
   AntiBan,
-  deviceOf,
   getContentType,
   normalizeMessageContent,
   isAudioSticker,
@@ -23421,7 +24633,9 @@ export {
   audioStickerSound,
   stickerReactionParentKey,
   messageText,
-  quickReply,
+  deviceOf,
+  CHAT_LIST_TYPES,
+  quickReply2 as quickReply,
   urlButton,
   callButton,
   copyButton,
@@ -23433,10 +24647,13 @@ export {
   toStickerWebp,
   ensureStickerWebp,
   Room,
+  GroupHistoryRejectedError,
   parseButtonReply,
   tokenizeCode,
   richResponse,
   REPORT_FLOWS,
+  REPORT_FLOW_SURFACES,
+  ALL_REPORT_FLOWS,
   buildReport,
   ReportStore,
   WAM_EVENTS,

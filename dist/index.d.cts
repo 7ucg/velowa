@@ -481,17 +481,34 @@ interface GroupMetadata {
     restrict: boolean;
     /** Only admins may send messages. */
     announce: boolean;
+    /**
+     * Whether group-history sharing is on for this group at all (the `<group_history/>` child of
+     * `w:g2`'s `<group>`). This is distinct from {@link GroupShareHistoryMode} (`memberAddAll`'s sibling,
+     * set via `Client.setGroupShareHistory`), which says *who* may send the history once sharing is on;
+     * this flag is whether a new/non-admin member can see it at all. Read-only here: no documented `w:g2`
+     * stanza is known to set it directly (the write path is the `group_history_toggle` app-state action,
+     * `Client.setGroupHistoryEnabled`), so its presence is reported but not inferred beyond "on/off".
+     */
+    historyEnabled: boolean;
     isCommunity: boolean;
     isCommunityAnnounce: boolean;
     linkedParent?: string;
     joinApprovalMode: boolean;
     /** `all_member_add` when every member may add participants. */
     memberAddAll: boolean;
+    /** Who may share the group's history with a newly added member (`member_share_group_history_mode`), as announced. */
+    shareHistoryMode?: string;
     ephemeralDuration?: number;
     participants: GroupParticipant[];
 }
 type ParticipantAction = 'add' | 'remove' | 'promote' | 'demote';
 type GroupSetting = 'announcement' | 'not_announcement' | 'locked' | 'unlocked';
+/**
+ * Who may share a group's past messages with someone who joins later. The create stanza spells these in
+ * lower case; the `w:mex` setter that changes it afterwards wants them upper-cased
+ * (`Client.setGroupShareHistory`), so do not share one spelling between the two.
+ */
+type GroupShareHistoryMode = 'all_member_share' | 'admin_share';
 declare class Groups {
     #private;
     private readonly request;
@@ -570,7 +587,13 @@ declare class Groups {
     metadata(jid: string): Promise<GroupMetadata>;
     /** Every group we are in, keyed by JID. */
     fetchAll(): Promise<Record<string, GroupMetadata>>;
-    create(subject: string, participants: string[], meId?: string): Promise<GroupMetadata>;
+    /**
+     * Create a group. `shareHistoryMode` states who may later share the group's history with a new
+     * member; the app always sends it at creation and defaults to letting every member do so. Leaving it
+     * off entirely means the group is created with whatever the server picks, which is not necessarily
+     * the same thing.
+     */
+    create(subject: string, participants: string[], meId?: string, shareHistoryMode?: GroupShareHistoryMode): Promise<GroupMetadata>;
     leave(id: string): Promise<void>;
     setSubject(jid: string, subject: string): Promise<void>;
     /** Set or (with an empty string) delete the description. */
@@ -641,6 +664,18 @@ interface GroupNotification {
     parentGroupJid?: string;
 }
 
+/** What the phone says about a full-history request (`FullHistorySyncOnDemandResponseCode`). */
+declare const FULL_HISTORY_RESPONSE_CODES: readonly ["REQUEST_SUCCESS", "REQUEST_TIME_EXPIRED", "DECLINED_SHARING_HISTORY", "GENERIC_ERROR", "ERROR_REQUEST_ON_NON_SMB_PRIMARY", "ERROR_HOSTED_DEVICE_NOT_CONNECTED", "ERROR_HOSTED_DEVICE_LOGIN_TIME_NOT_SET", "ERROR_MULTI_PROVIDER_NOT_CONFIGURED"];
+/** The phone's answer code to a full-history request; `UNKNOWN` for a code newer than this list. */
+type FullHistorySyncResponseCode = (typeof FULL_HISTORY_RESPONSE_CODES)[number] | 'UNKNOWN';
+/** The phone's answer to `requestFullHistorySync`. */
+interface FullHistorySyncResponse {
+    /** The id `requestFullHistorySync` returned (echoed from the request metadata). */
+    requestId?: string;
+    /** Stanza id of the request this answers. */
+    stanzaId?: string;
+    responseCode?: FullHistorySyncResponseCode;
+}
 interface DecodedMessage {
     id: string;
     from: string;
@@ -654,6 +689,14 @@ interface DecodedMessage {
         version?: number;
     };
     message: Record<string, unknown>;
+}
+/**
+ * Rejection of a request (iq, message ack, call ack) that was still waiting for the server when the socket
+ * closed. The server may already have acted on the stanza (the answer is simply lost), so the outcome is
+ * unknown: re-read the state (e.g. re-sync the app-state collection) before retrying a write.
+ */
+declare class ConnectionClosedError extends Error {
+    constructor(message?: string);
 }
 
 /** Which kind of client a message id's own shape (length and prefix) says generated it. */
@@ -1140,13 +1183,47 @@ interface PlannedMutation {
         valueObject: Record<string, unknown>;
     };
 }
-declare const addLabel: (l: {
+/**
+ * `LabelEditAction.ListType`, spelled as the proto spells it (`proto/WAProto.proto`, `LabelEditAction`).
+ * The order is the wire order 0..20, so the index into this array is the enum number.
+ */
+declare const CHAT_LIST_TYPES: readonly ["NONE", "UNREAD", "GROUPS", "FAVORITES", "PREDEFINED", "CUSTOM", "COMMUNITY", "SERVER_ASSIGNED", "DRAFTED", "AI_HANDOFF", "CHANNELS", "AI_RESPONDING", "ARCHIVED", "LOCKED", "INVITES", "THIRD_PARTY", "LEAD", "MENTIONS_AND_REPLIES", "REQUESTS", "BUSINESS", "ONE_ON_ONE"];
+/** One of the 21 `LabelEditAction.ListType` names. */
+type ChatListType = (typeof CHAT_LIST_TYPES)[number];
+interface LabelEdit {
+    /** The account-wide upsert key. Positive decimal ids; do not reuse one you have deleted. */
     id: string;
     name: string;
-    color: number;
-    predefinedId?: string;
+    /**
+     * A palette index, not an RGB value. The legacy Android/iPhone label palettes are 0..19; the newer
+     * chat-list pill palette is 0..21 and reserves 0 and 10 for the AI lists.
+     */
+    color?: number;
+    /**
+     * The predefined-list number. The wire field is an int32; a numeric string (the type this field
+     * used to have) is still accepted and converted.
+     */
+    predefinedId?: number | string;
     deleted?: boolean;
-}) => PlannedMutation;
+    orderIndex?: number;
+    isActive?: boolean;
+    /** The chat-list kind. Omit it for a legacy name/color label; `'CUSTOM'` makes a real chat list. */
+    type?: ChatListType;
+    isImmutable?: boolean;
+    /** Unix milliseconds. */
+    muteEndTimeMs?: number;
+}
+/**
+ * A new, active custom chat list - the one the app's "new list" button makes. Equivalent to
+ * `addLabel({ ..., type: 'CUSTOM', isActive: true })`.
+ */
+declare const customChatList: (id: string, name: string, extra?: Omit<LabelEdit, "id" | "name" | "type" | "isActive">) => PlannedMutation;
+/** One entry of a batch label change: tie a chat to a label, or (`labeled: false`) take it off again. */
+interface ChatLabelChange {
+    jid: string;
+    labelId: string;
+    labeled: boolean;
+}
 /** A quick reply ("/shortcut" text) of a business account. Deleting needs the same \`timestamp\` it was made with. */
 declare const quickReply$1: (q: {
     shortcut: string;
@@ -1156,6 +1233,58 @@ declare const quickReply$1: (q: {
     keywords?: string[];
 }) => PlannedMutation;
 type StatusAudience = 'contacts' | 'except' | 'only';
+
+/** A label as the phone defined it (`LabelEditAction`). */
+interface ChatLabel {
+    id: string;
+    name: string;
+    /** A palette index, not an RGB value. */
+    color?: number;
+    /** Number of the predefined list this label stands for (unread, groups, ...). */
+    predefinedId?: number;
+    orderIndex?: number;
+    isActive?: boolean;
+    type?: ChatListType;
+    isImmutable?: boolean;
+    /** Unix milliseconds. */
+    muteEndTimeMs?: number;
+    /** Unix milliseconds of the app-state action that last wrote the label (the unit clients put in `SyncActionValue.timestamp`). */
+    timestamp?: number;
+}
+/** One chat that carries a label (`label_jid`, labeled = true). */
+interface ChatLabelMembership {
+    labelId: string;
+    chatJid: string;
+    /** Unix milliseconds of the app-state action that last wrote the association. */
+    timestamp?: number;
+}
+/**
+ * How far the local copy of the `regular` collection backs the view:
+ * - `uninitialized`: nothing trustworthy yet (never synced, or a store that predates the projection and has
+ *   not been rebuilt from a snapshot). `labels` and `memberships` are empty and mean nothing.
+ * - `partial`: a rebuild started but did not reach its last page, or the collection's integrity check is
+ *   known to disagree. The lists are what we have, possibly incomplete.
+ * - `synced`: the lists mirror the collection at `version`.
+ */
+type ChatLabelsSyncState = {
+    state: 'uninitialized';
+} | {
+    state: 'partial';
+    version: number;
+} | {
+    state: 'synced';
+    version: number;
+};
+interface ChatLabelsView {
+    syncState: ChatLabelsSyncState;
+    /**
+     * Custom labels only, ordered by `orderIndex` (labels without one last, then by id). `label_reordering`
+     * actions are not folded, so a reorder that does not also rewrite `orderIndex` is not reflected here.
+     */
+    labels: ChatLabel[];
+    /** Chats per custom label, sorted by label id then JID. */
+    memberships: ChatLabelMembership[];
+}
 
 interface WhatsAppLookup {
     jid: string;
@@ -1463,8 +1592,12 @@ declare class Communities {
     transferOwnership: (communityJid: string, newOwnerJid: string) => Promise<unknown>;
     /** Create a community; it starts with an announcement and a general sub-group. */
     create(subject: string, description?: string): Promise<GroupMetadata>;
-    /** Create a new group inside a community. */
-    createGroup(subject: string, participants: string[], communityJid: string): Promise<GroupMetadata>;
+    /**
+     * Create a new group inside a community. A sub-group is an ordinary group as far as creation goes, so
+     * it carries the same `member_share_group_history_mode` as `Groups.create`. The community itself
+     * (`create` above) does not: that stanza is the parent, and the server rejects the child there.
+     */
+    createGroup(subject: string, participants: string[], communityJid: string, shareHistoryMode?: GroupShareHistoryMode): Promise<GroupMetadata>;
     leave(id: string): Promise<void>;
     linkGroup(groupJid: string, communityJid: string): Promise<void>;
     unlinkGroup(groupJid: string, communityJid: string, removeOrphanedMembers?: boolean): Promise<void>;
@@ -1548,6 +1681,15 @@ interface HistoryChunk {
     globalSettings?: Record<string, unknown>;
     /** Call history, decoded as-is (`CallLogRecord`: callResult, duration, isVideo, participants, ...). */
     callLogRecords?: Record<string, unknown>[];
+}
+/** Window and id options of `Client.requestFullHistorySync`. */
+interface FullHistorySyncOptions {
+    /** Only history from this time on (unix seconds). */
+    fromTimestamp?: number;
+    /** Only this many days of history. */
+    durationDays?: number;
+    /** Your own request id (also used as the peer stanza id); generated when omitted. */
+    requestId?: string;
 }
 
 interface NewsletterMetadata {
@@ -1792,6 +1934,28 @@ interface BlocklistChange {
         jid: string;
         action: string;
     }[];
+}
+interface DeviceListUpdate {
+    /** Whose device list this is: our own account (the `<devices>` child of `account_sync`) or a contact
+     * (a top-level `<notification type="devices">`). */
+    jid: string;
+    /** The server's hash of the device set; a change to it is what signals the list moved. */
+    dhash?: string;
+    /** Every device currently on the account: the bare JID is the primary, each companion carries its
+     * key index. A companion appearing or vanishing here is how a link / unlink is learned. */
+    devices: {
+        jid: string;
+        keyIndex?: number;
+    }[];
+    timestamp?: number;
+}
+interface BusinessVerifiedName {
+    jid: string;
+    /** The server's trust level for the name (`unknown`, `low`, `high`, …). */
+    verifiedLevel?: string;
+    /** The certificate serial, stable per business, so a change means the verified name was re-issued. */
+    serial?: string;
+    timestamp?: number;
 }
 type ContactChange = {
     action: 'update';
@@ -2251,6 +2415,107 @@ declare class Privacy {
     migrateBlocklistToLid: (jids: string[], dhash?: string, dirtyAck?: boolean) => Promise<unknown>;
     createReminder: (title: string, body: string, scheduledTime: number) => Promise<unknown>;
     deleteReminder: (reminderId: string) => Promise<unknown>;
+}
+
+/** Why a bundle was refused as a whole. */
+type GroupHistoryRejection = 
+/** The message was not sent in a group. */
+'not_group'
+/** The bundle announces something other than `application/protobuf`, or a required field is absent. */
+ | 'malformed'
+/** A hash is not 32 bytes (or the blob claims to be unencrypted), or the media key is not 32 bytes. */
+ | 'bad_hash'
+/** The metadata does not carry receivers, a window timestamp and a message count. */
+ | 'bad_metadata'
+/** We are not among `historyReceivers`: this bundle was not meant for us. */
+ | 'not_a_receiver'
+/** The sender is not (or no longer) a member of the group. */
+ | 'sender_not_member'
+/** The sender is a plain member and the group does not let members share history. */
+ | 'sender_not_allowed' | 'download_failed'
+/** The blob decrypted but is not a `GroupHistory`. */
+ | 'protobuf_parse_failed';
+declare class GroupHistoryRejectedError extends Error {
+    readonly reason: GroupHistoryRejection;
+    constructor(reason: GroupHistoryRejection, detail?: string, options?: {
+        cause?: unknown;
+    });
+}
+/** Why one contained message was left out (the rest of the bundle is still delivered). */
+type GroupHistorySkipReason = 
+/** `key.remoteJid` is not the bundle's group. */
+'invalid_jid' | 'non_hex_id' | 'missing_participant'
+/** Dated in the future (beyond the clock drift allowance) relative to the bundle itself. */
+ | 'timestamp_after_bundle'
+/** Older than the oldest timestamp the sender declared for the bundle's window. */
+ | 'timestamp_too_old' | 'not_shareable' | 'duplicate' | 'max_limit_reached'
+/** A comment or associated child whose parent is not part of the bundle. */
+ | 'orphan_parent_not_in_bundle' | 'invalid_comment';
+/** A `WebMessageInfo` as plain JSON (longs as strings, bytes as base64), with a checked key. */
+interface GroupHistoryMessage {
+    key: {
+        remoteJid: string;
+        fromMe: boolean;
+        id: string;
+        participant?: string;
+    };
+    /**
+     * Who vouches for this entry: the member who sent the bundle. A bundle is sender-attested, not
+     * authenticated - its sender can name any author in `key.participant` - so never present the author as
+     * verified. Different from `key.participant` whenever the bundle sender relays someone else's message.
+     */
+    attestedBy: string;
+    /**
+     * Whether the named author is a current member of the group. Former members legitimately appear in a
+     * history, so a `false` here is not a rejection reason; it only means the claim cannot be cross-checked
+     * against the member list.
+     */
+    authorIsMember: boolean;
+    messageTimestamp?: string | number;
+    message?: Record<string, unknown>;
+    pushName?: string;
+    [field: string]: unknown;
+}
+interface GroupHistorySkipped {
+    id?: string;
+    reason: GroupHistorySkipReason;
+}
+/** Children that belong to a counted message (album items, poll options, ...). Not part of `messageCount`. */
+interface GroupHistoryAssociated {
+    parent: {
+        id: string;
+        remoteJid?: string;
+        participant?: string;
+    };
+    /** `MessageAssociation.AssociationType` name, e.g. `MEDIA_ALBUM`. */
+    associationType?: string;
+    messages: GroupHistoryMessage[];
+}
+interface GroupHistoryMetadata {
+    historyReceivers: string[];
+    nonHistoryReceivers: string[];
+    /** Unix seconds. */
+    oldestMessageTimestampInWindow: number;
+    /** Unix seconds; also covers older pinned messages. */
+    oldestMessageTimestampInBundle?: number;
+    messageCount: number;
+}
+/** A validated history bundle, as emitted by the `history.group` event. Nothing is stored for you. */
+interface GroupHistoryEvent {
+    group: string;
+    /** Who sent the bundle (the member that shared the history with us). */
+    sender: string;
+    /** Id of the bundle message itself. */
+    bundleId: string;
+    metadata: GroupHistoryMetadata;
+    /** The history proper, in the order the sender packed them (newest first in the app). */
+    messages: GroupHistoryMessage[];
+    associated: GroupHistoryAssociated[];
+    comments: GroupHistoryMessage[];
+    /** Pinned messages older than the window. */
+    pinned: GroupHistoryMessage[];
+    /** Entries left out, with the reason. */
+    skipped: GroupHistorySkipped[];
 }
 
 /* tslint:disable */
@@ -2730,6 +2995,32 @@ declare const REPORT_FLOWS: {
     /** Report from the media viewer. */
     readonly mediaViewer: "media_viewer";
 };
+/**
+ * Every `spam_flow` entry point the app's enum carries (97), grouped by the surface it comes from, in the
+ * app's own order. 19 of these are refused by the client's own check before any stanza is sent (see
+ * `REJECTED_FLOWS`); the other 78 are accepted. `REPORT_FLOWS` above is just the ergonomic shortlist of the
+ * valid ones a host usually wants. Full catalogue here so any valid flow can be passed by name/string.
+ */
+declare const REPORT_FLOW_SURFACES: {
+    /** Chat / 1:1 */
+    readonly chat: readonly ["chat", "message_menu", "overflow_menu", "overflow_menu_report", "overflow_menu_block", "block_dialog", "block_header_chat", "chat_list_block", "chat_list_context_menu_block", "chat_list_noinsub_block", "chat_list_swipe_delete_block_upsell", "chat_list_swipe_delete_report_upsell", "triggered_block", "notification_block", "missed_call_notification_block", "feedback_not_interested_block", "user_controls_stop_block", "media_viewer", "view_once_viewer", "account_info", "account_info_block", "account_info_report", "account_info_report_as_guest_user", "album_media_menu_report", "iab_menu_report", "extension_menu_report", "comment_actions_bottom_sheet", "payment_transaction_report"];
+    /** 1:1 spam banners */
+    readonly spamBanner: readonly ["1_1_spam_banner_block", "1_1_spam_banner_report", "1_1_old_spam_banner_block", "one_to_one_spam_banner_block_server_flagged_suspicious", "user_initiated_chat_suspicious_banner_block", "user_initiated_chat_suspicious_banner_safety_tools_block", "user_initiated_chat_suspicious_banner_safety_tools_report", "dependant_chat_request_banner_decline_report_upsell", "dependant_unknown_conversation_trust_signals_block"];
+    /** FMX safety cards */
+    readonly fmxCard: readonly ["chat_fmx_card_block", "chat_fmx_card_block_suspicious", "chat_fmx_card_block_server_flagged_suspicious", "chat_fmx_card_report_as_guest_user", "chat_fmx_card_safety_tools_block", "chat_fmx_card_safety_tools_block_suspicious", "chat_fmx_card_safety_tools_report", "chat_fmx_card_safety_tools_report_suspicious", "user_initiated_chat_fmx_card_safety_tools_block", "user_initiated_chat_fmx_card_safety_tools_report", "trust_question_bottomsheet_block_server_flagged_suspicious"];
+    /** On-device scam alerts */
+    readonly scamAlert: readonly ["odml_scam_alert_blocked_composer_block", "odml_scam_alert_bottom_sheet_block", "odml_scam_alert_bottom_sheet_trust", "odml_scam_alert_fmx_card_block", "odml_scam_alert_fmx_card_trust", "odml_scam_alert_suspicious_banner_block", "odml_scam_alert_suspicious_banner_trust"];
+    /** Group / community */
+    readonly group: readonly ["group_info", "group_info_report", "group_info_leave_report_upsell", "group_spam_banner_exit", "group_spam_banner_exit_group_history", "group_spam_banner_report", "left_group_spam_banner_report", "group_safety_check_bottom_sheet", "group_fmx_card_leave", "group_fmx_card_leave_non_suspicious", "group_chatlist_leave_report_upsell", "group_chatlist_swipe_leave_report_upsell", "group_overflow_menu_leave_report_upsell", "community_home", "community_announcement_group_suspicious_banner_exit_dialog", "community_home_suspicious_banner_exit_dialog", "overflow_menu_community_report"];
+    /** Calls */
+    readonly call: readonly ["call_log", "call_log_block", "call_detail_overflow_report", "call_detail_safety_tools_block", "call_detail_safety_tools_report", "call_spam_dialog_block", "call_spam_dialog_report", "guest_call_report", "guest_call_participant_report"];
+    /** Channels / status / events */
+    readonly channel: readonly ["newsletter_info_report", "newsletter_question_response_report", "channel_status_report", "status_post_report", "status_question_answer", "wamo_channel_report", "event_home_report", "event_info_report"];
+    /** Business (Coexistence) */
+    readonly business: readonly ["biz_account_info_block", "biz_block_header_chat", "biz_block_list", "biz_call_log_block", "biz_overflow_menu_block", "biz_spam_banner_block", "ent_client", "frx"];
+};
+/** The full set of every known `spam_flow` string (97), flattened from `REPORT_FLOW_SURFACES`. */
+declare const ALL_REPORT_FLOWS: ReadonlySet<string>;
 /** A message to hand over as evidence. Taken from what this client sent or received (`ReportStore`). */
 interface ReportedMessage {
     id: string;
@@ -2750,6 +3041,9 @@ interface ReportedMessage {
         token?: Uint8Array;
         version?: number;
     };
+    /** WhatsApp's internal message-type int, emitted as `<raw local_message_type>` when known (the app sends
+     * it; the mapping is internal, so it is omitted rather than guessed when absent). */
+    localMessageType?: number;
 }
 interface ReportOptions {
     /** Where the report comes from; see `REPORT_FLOWS`. Defaults per kind. */
@@ -2937,6 +3231,11 @@ type ClientEvents = {
     'chat.update': ChatUpdate;
     /** A contact's saved name changed. */
     'contact.update': ContactUpdate;
+    /**
+     * The custom chat labels or their chat memberships changed (edited on another device or by us, or rebuilt
+     * from a snapshot). Carries the whole read model, as `getChatLabels()` would return it.
+     */
+    'labels.update': ChatLabelsView;
     /** Delivery / read / played receipts for messages we sent. */
     receipt: ReceiptEvent;
     /** Online/offline and typing indicators (after `subscribePresence`, or in open chats). */
@@ -2951,7 +3250,11 @@ type ClientEvents = {
     'message.undecryptable': {
         key: MessageKey;
     };
-    /** A message with no content for this device, e.g. a view-once photo (only the phone can open those). */
+    /**
+     * A message with no content for this device, e.g. a view-once photo (only the phone can open those), or a
+     * Meta AI reply that cannot be opened (`reason: 'bot'`: the secret of the message it answers is unknown here,
+     * e.g. after a restart, or authentication failed). The bot case fires once per stanza and cannot be asked for again.
+     */
     'message.unavailable': {
         key: MessageKey;
         reason: string;
@@ -2965,6 +3268,17 @@ type ClientEvents = {
         message: Record<string, unknown>;
         timestamp?: number;
     };
+    /**
+     * The phone answered `requestFullHistorySync`: `responseCode` says whether it will share (`REQUEST_SUCCESS`)
+     * or why not. The history itself follows as ordinary `history` chunks.
+     */
+    'history.full-sync-response': FullHistorySyncResponse;
+    /**
+     * A group member shared the group's recent history with us (a `messageHistoryBundle`, sent after we were added).
+     * Downloaded, decrypted and checked (sender is a member allowed to share, group and ids match, limits); entries that
+     * failed a check are listed in `skipped`. Nothing is stored for you. A bundle that is refused as a whole only logs.
+     */
+    'history.group': GroupHistoryEvent;
     /** A group changed (members, subject, settings). */
     'group.update': GroupNotification;
     /** Any server notification, parsed or not (account_sync, devices, picture, ...). */
@@ -2995,6 +3309,12 @@ type ClientEvents = {
     /** Our own blocklist changed from another linked device or a server-side migration - the only way
      * such a change is ever pushed live (a direct fetch only sees the current list, not a change). */
     'contact.blocklist': BlocklistChange;
+    /** A device was linked to or removed from an account: our own (the `<devices>` of `account_sync`) or a
+     * contact's (a top-level `devices` notification). The live signal behind a companion being added or
+     * logged out. */
+    'devices.update': DeviceListUpdate;
+    /** A business contact's verified name changed (name, trust level, or certificate serial). */
+    'contact.business': BusinessVerifiedName;
     /** Right after connecting, how much the server is about to redeliver while we were offline. */
     'offline.preview': {
         total: number;
@@ -3072,10 +3392,31 @@ declare class Client {
      * side - a genuinely received message already reads as `fromMe: false` by default (see `serialize()`),
      * so building and emitting a normal-looking incoming message is the entire trick.
      *
+     * It always tells the server the message arrived and was read, so the fake is indistinguishable from a
+     * real receive on the wire: the delivery receipt a real arrival sends (double tick) and then the read
+     * receipt (blue ticks / `t`). These are real `<receipt>`s to `from` for the fabricated id - they only
+     * mean anything against a target whose message id this really is (your own test account, a device you
+     * control); a peer that never sent this id ignores them. Fired detached, so the method stays synchronous.
+     *
+     * A string is wrapped the way a real client would: a plain line becomes a bare `conversation`, but a
+     * line that contains a link becomes an `extendedTextMessage` (the shape a real send with a link uses).
+     * Either way it carries a `messageContextInfo` with `deviceListMetadata`, so the stored/emitted proto
+     * matches a genuine receive rather than a bare `{ conversation }`. The id is in the incoming-message
+     * format (random uppercase hex), not our own `3EB0…` send id, and `pushName` sets the sender's display
+     * name. Pass a full content object to bypass all of this.
+     *
      * Not for groups, same restriction the original mod enforces: a fabricated `participant` can collide
      * with real membership-list validation if this ever gets mixed into real group state.
      */
-    simulateIncomingMessage(from: string, content: string | Record<string, unknown>): DecodedMessage;
+    simulateIncomingMessage(from: string, content: string | Record<string, unknown>, opts?: {
+        pushName?: string;
+    }): DecodedMessage;
+    /**
+     * Send the delivery then the read receipt for a fabricated incoming message. Its own method so a test can
+     * observe which id the simulation addresses without a live connection.
+     * @internal
+     */
+    sendSimulatedReceipts(from: string, id: string): Promise<void>;
     /** React to a message with an emoji (empty string removes the reaction). */
     react(key: MessageKey, emoji: string): Promise<string>;
     /** Edit the text of one of our own messages. */
@@ -3172,6 +3513,13 @@ declare class Client {
     downloadMedia(message: Record<string, unknown>, opts?: {
         key?: MessageKey;
     }): Promise<Buffer>;
+    /**
+     * Download, decrypt and validate the group history a member shared with us (`message.messageHistoryBundle` of
+     * a received message, normally handled for you and delivered as `history.group`). Rejects with a
+     * `GroupHistoryRejectedError` (`reason` says why) for a bundle that is not for us, not from a member allowed to
+     * share, or malformed; entries that fail a per-message check are left out and listed in `skipped`.
+     */
+    readGroupHistory(m: Pick<DecodedMessage, 'id' | 'from' | 'participant' | 'timestamp' | 'message'>): Promise<GroupHistoryEvent>;
     /** Download a message's own thumbnail (a link preview's picture, or a media message's small preview) -
      * independent of, and usually much smaller than, its main attachment. Most link-preview thumbnails are
      * unencrypted. */
@@ -3217,7 +3565,8 @@ declare class Client {
      * Edit an event card's details. `key` is the card's key and `creator` who sent it (the card must have been
      * received here, because its secret is needed). The delivery stanza for this needs `type="event"`, `edit="1"`
      * and a `<meta event_type="edit"/>` child - omitting any of them is accepted by the server but the WhatsApp
-     * app silently ignores the edit, so this builds that shape rather than leaving it to the caller.
+     * app silently ignores the edit. The sender derives all three from the `EVENT_EDIT` envelope itself, on the
+     * first send and on a retry resend alike.
      */
     editEvent(key: MessageKey, creator: string, o: EventOptions): Promise<string>;
     /**
@@ -3236,13 +3585,23 @@ declare class Client {
      */
     fetchMessageHistory: (count: number, oldest: MessageKey, oldestTimestampMs: number) => Promise<string>;
     /**
+     * Ask the phone for a full history sync (as after linking), optionally bounded to a time window:
+     * `fromTimestamp` (unix seconds) and/or `durationDays`; leave both out (or 0) to let the phone decide.
+     * Resolves with the request id, which the phone's answer echoes in `history.full-sync-response`
+     * (`responseCode`); pass your own `requestId` to know it before sending, as the answer can beat this
+     * promise. The history itself arrives as ordinary `history` chunks if the phone agrees.
+     */
+    requestFullHistorySync(opts?: FullHistorySyncOptions): Promise<string>;
+    /**
      * Ask the phone to send a message again that arrived undecryptable ("Waiting for this message").
      * The answer arrives as a `message.resent` event.
      */
     requestPlaceholderResend: (key: MessageKey) => Promise<string>;
     /**
      * Ask the phone that sent a media message to upload it again (the file expired on WhatsApp's servers).
-     * Returns the message with the new `directPath`, ready for `downloadMedia`.
+     * Returns the message with the new `directPath`, ready for `downloadMedia`. Its media is marked as
+     * re-uploaded, so the original `fileEncSha256` (which describes the expired upload) is no longer enforced;
+     * the media-key MAC and `fileSha256` still are.
      */
     updateMediaMessage(key: MessageKey, message: Record<string, unknown>, timeoutMs?: number): Promise<Record<string, unknown>>;
     /** Mark messages as read (`read-self` keeps read receipts private). */
@@ -3317,8 +3676,27 @@ declare class Client {
      * devices see it too, and remembers it locally for presence stanzas this client builds afterward.
      */
     updateProfileName(name: string): Promise<void>;
-    addLabel: (l: Parameters<typeof addLabel>[0]) => Promise<void>;
+    addLabel: (l: LabelEdit) => Promise<void>;
+    /** Create a custom chat list (a filter pill in the chat list). `id` is the account-wide upsert key. */
+    customChatList: (id: string, name: string, extra?: Parameters<typeof customChatList>[2]) => Promise<void>;
     labelChat: (jid: string, labelId: string, labeled?: boolean) => Promise<void>;
+    /**
+     * Tie several chats to labels (or take them off) in ONE app-state patch, instead of one patch per chat.
+     * Two changes for the same chat and label are rejected before anything is sent. If the connection drops
+     * mid-send the patch may or may not have reached the phone: read `getChatLabels()` back (after a
+     * `resyncAppState(['regular'])`) before retrying.
+     */
+    labelChats: (changes: readonly ChatLabelChange[]) => Promise<void>;
+    /**
+     * The custom chat labels and which chats carry them, as last synced from the phone. Persisted next to the
+     * app-state collection, so it survives restarts. Check `syncState` first: `uninitialized` means no
+     * trustworthy copy exists yet (call `rebuildChatLabels()`), `partial` that a rebuild did not finish or the
+     * collection failed its integrity check, `synced` that the lists are current. Needs a live connection,
+     * like the other app-state calls.
+     */
+    getChatLabels(): ChatLabelsView;
+    /** Download the `regular` app-state collection from scratch and return the rebuilt chat labels. */
+    rebuildChatLabels(): Promise<ChatLabelsView>;
     labelMessage: (jid: string, labelId: string, messageId: string, labeled?: boolean) => Promise<void>;
     /** Default disappearing-messages timer for a 1:1 chat, in seconds (0 = off). */
     setChatEphemeral: (jid: string, seconds: number) => Promise<void>;
@@ -3410,6 +3788,12 @@ declare class Client {
     setGroupMemberAddMode: (jid: string, mode: "admin_add" | "all_member_add") => Promise<void>;
     /** Group permission "Send message history" (members may send past messages to new members). */
     setGroupShareHistory: (jid: string, mode: "all_member_share" | "admin_share") => Promise<unknown>;
+    /**
+     * Whether a new/non-admin member of a group can see messages sent before they joined
+     * (`group_history_toggle` app-state action; distinct from {@link setGroupShareHistory}, which says who
+     * may send that history once this is on). Needs a live connection, like the other app-state calls.
+     */
+    setGroupHistoryEnabled: (jid: string, enabled?: boolean) => Promise<void>;
     /** Our "member tag" in a group (shown next to the name; empty string removes it). */
     setMemberLabel(groupJid: string, label: string): Promise<string>;
     /** Send a poll (2-12 options). Votes arrive encrypted as `pollUpdateMessage`. */
@@ -3616,6 +4000,7 @@ declare class Client {
     }): Promise<{
         reportId?: string;
         blocked: boolean;
+        response: BinaryNode;
     }>;
     /**
      * Report a group. `leave: true` leaves it afterwards ("Exit group and report"). The group name is looked up when
@@ -3839,6 +4224,10 @@ interface MediaRetryResult {
     /** `SUCCESS`, `NOT_FOUND`, `DECRYPTION_ERROR` or `GENERAL_ERROR`. */
     result: string;
     directPath?: string;
+    /** `MediaRetryNotification.messageSecret` (field 4), when the phone populated it. WhatsApp Web does not use
+     * it to decrypt the re-upload (the original `mediaKey` still does that); surfaced verbatim for callers that
+     * inspect or persist notification fields. Secret material: do not log it. */
+    messageSecret?: Uint8Array;
 }
 
 /**
@@ -3874,4 +4263,4 @@ declare class MemoryStore {
     }[];
 }
 
-export { ANTIBAN_DEFAULTS, type AbProps, type AdminSplitSendOptions, AntiBan, type AntiBanConfig, AntiBanError, AppStateCollection, type AppStateKeyLookup, type AppStateMac, type AppStateMutation, type AppStateResult, type AuthStore, type BinaryNode, type BotDirectory, type BotEntry, type BotProfile, type BotSection, type BroadcastQuota, Browsers, type ButtonReply, type ButtonsOptions, CHAT_THEME_IDS, type CallFileOptions, type ChatThemeId, Client, type ClientEvents, type ClientOptions, type ConnectionUpdate, DEFAULT_HISTORY_SYNC, DEVICE_PROFILES, type DecryptedMessage, type EncryptedMessage, type EventOptions, type EventResponseType, type FakeChatDetected, type FakeMsg, FrameDecoder, GroupCache, type GroupInfo, HISTORY_SYNC_FLAGS, type HistorySyncFlag, type InteractiveOptions, type LinkPreview, type LinkPreviewOptions, type ListOptions, type ListSection, type Listener, type LocalAudioOptions, type MediaFileOptions, type MediaRetryResult, type MediaSource, MemoryAuthStore, MemorySignalStorage, MemoryStore, type Message, type MessageContent, type MessageIdDevice, type MessageKey, type NativeButton, NoiseTransport, NoiseXxHandshake, type Order, type OrderProduct$1 as OrderProduct, PLATFORM_TYPES, type PaymentRequestInput, type PlatformType, type PreKeyBundleInput, type ProductInput, ProtocolLogger, type ProtocolLoggerOptions, type Quoted, type QuotedMessage, RELEASE_CHANNELS, REPORT_FLOWS, type ReleaseChannel, type ReportOptions, ReportStore, type ReportedMessage, type RetentionOptions, type RichResponseOptions, Room, type RoomAdmit, type RoomEvents, type RoomOptions, type RoomPerson, type SecurityCodeVersion, type SendContentOptions, type SessionInfo, SignalCipher, type SignalStorage, type StickerConvertOptions, type StickerInput, type StickerMetadata, type TemplateOptions, type TextOptions, TypedEmitter, USER_AGENT_PLATFORMS, type Unsubscribe, type UserAgentPlatform, type VideoFileOptions, WAM_EVENTS, WAM_GLOBALS, WEB_SUB_PLATFORMS, type WamEvent, type WamValue, type WebSubPlatform, addStickerMetadata, areJidsSameUser, audioStickerSound, buildReport, callButton, compressSession, connHeader, copyButton, createSignalCipher, decodeAudioFile, decodeNode, decodeVideoFile, deviceOf, deviceProfile, encodeFrame, encodeNode, encodeWam, ensureStickerWebp, fetchLinkPreview, findUrl, getContentType, getFakeMsg, getStickerMetadata, isAudioSticker, isGroupAdmin, isJidBroadcast, isJidGroup, isJidNewsletter, isJidStatusBroadcast, isJidUser, isLidUser, isLottieSticker, isMe, isWebp, jidDecode, jidEncode, jidNormalizedUser, linkPreviewMessage, listSessions, messageText, migrateFlatSessions, newAppStateCollection, newIdentityKeyPair, newPreKeys, newSignedPreKey, normalizeMessageContent, parseButtonReply, pollOptionHash, pruneSessions, quickReply, restoreAppStateCollection, richResponse, serialize, singleSelect, splitAnnexB, startXxHandshake, stickerReactionParentKey, toStickerWebp, tokenizeCode, urlButton, vcardFor, writeWav };
+export { ALL_REPORT_FLOWS, ANTIBAN_DEFAULTS, type AbProps, type AdminSplitSendOptions, AntiBan, type AntiBanConfig, AntiBanError, AppStateCollection, type AppStateKeyLookup, type AppStateMac, type AppStateMutation, type AppStateResult, type AuthStore, type BinaryNode, type BotDirectory, type BotEntry, type BotProfile, type BotSection, type BroadcastQuota, Browsers, type ButtonReply, type ButtonsOptions, CHAT_LIST_TYPES, CHAT_THEME_IDS, type CallFileOptions, type ChatLabel, type ChatLabelChange, type ChatLabelMembership, type ChatLabelsSyncState, type ChatLabelsView, type ChatListType, type ChatThemeId, Client, type ClientEvents, type ClientOptions, ConnectionClosedError, type ConnectionUpdate, DEFAULT_HISTORY_SYNC, DEVICE_PROFILES, type DecryptedMessage, type EncryptedMessage, type EventOptions, type EventResponseType, type FakeChatDetected, type FakeMsg, FrameDecoder, type FullHistorySyncResponse, type FullHistorySyncResponseCode, GroupCache, type GroupHistoryAssociated, type GroupHistoryEvent, type GroupHistoryMessage, type GroupHistoryMetadata, GroupHistoryRejectedError, type GroupHistoryRejection, type GroupHistorySkipReason, type GroupHistorySkipped, type GroupInfo, HISTORY_SYNC_FLAGS, type HistorySyncFlag, type InteractiveOptions, type LabelEdit, type LinkPreview, type LinkPreviewOptions, type ListOptions, type ListSection, type Listener, type LocalAudioOptions, type MediaFileOptions, type MediaRetryResult, type MediaSource, MemoryAuthStore, MemorySignalStorage, MemoryStore, type Message, type MessageContent, type MessageIdDevice, type MessageKey, type NativeButton, NoiseTransport, NoiseXxHandshake, type Order, type OrderProduct$1 as OrderProduct, PLATFORM_TYPES, type PaymentRequestInput, type PlatformType, type PreKeyBundleInput, type ProductInput, ProtocolLogger, type ProtocolLoggerOptions, type Quoted, type QuotedMessage, RELEASE_CHANNELS, REPORT_FLOWS, REPORT_FLOW_SURFACES, type ReleaseChannel, type ReportOptions, ReportStore, type ReportedMessage, type RetentionOptions, type RichResponseOptions, Room, type RoomAdmit, type RoomEvents, type RoomOptions, type RoomPerson, type SecurityCodeVersion, type SendContentOptions, type SessionInfo, SignalCipher, type SignalStorage, type StickerConvertOptions, type StickerInput, type StickerMetadata, type TemplateOptions, type TextOptions, TypedEmitter, USER_AGENT_PLATFORMS, type Unsubscribe, type UserAgentPlatform, type VideoFileOptions, WAM_EVENTS, WAM_GLOBALS, WEB_SUB_PLATFORMS, type WamEvent, type WamValue, type WebSubPlatform, addStickerMetadata, areJidsSameUser, audioStickerSound, buildReport, callButton, compressSession, connHeader, copyButton, createSignalCipher, decodeAudioFile, decodeNode, decodeVideoFile, deviceOf, deviceProfile, encodeFrame, encodeNode, encodeWam, ensureStickerWebp, fetchLinkPreview, findUrl, getContentType, getFakeMsg, getStickerMetadata, isAudioSticker, isGroupAdmin, isJidBroadcast, isJidGroup, isJidNewsletter, isJidStatusBroadcast, isJidUser, isLidUser, isLottieSticker, isMe, isWebp, jidDecode, jidEncode, jidNormalizedUser, linkPreviewMessage, listSessions, messageText, migrateFlatSessions, newAppStateCollection, newIdentityKeyPair, newPreKeys, newSignedPreKey, normalizeMessageContent, parseButtonReply, pollOptionHash, pruneSessions, quickReply, restoreAppStateCollection, richResponse, serialize, singleSelect, splitAnnexB, startXxHandshake, stickerReactionParentKey, toStickerWebp, tokenizeCode, urlButton, vcardFor, writeWav };

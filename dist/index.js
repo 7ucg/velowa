@@ -4,15 +4,19 @@
  * Parts from other projects keep their own licences: see THIRD_PARTY_NOTICES.md.
  */
 import {
+  ALL_REPORT_FLOWS,
   ANTIBAN_DEFAULTS,
   AntiBan,
   AntiBanError,
   AppStateCollection,
   Browsers,
+  CHAT_LIST_TYPES,
   Client,
+  ConnectionClosedError,
   DEFAULT_HISTORY_SYNC,
   DEVICE_PROFILES,
   FrameDecoder,
+  GroupHistoryRejectedError,
   HISTORY_SYNC_FLAGS,
   MemorySignalStorage,
   NoiseTransport,
@@ -21,6 +25,7 @@ import {
   ProtocolLogger,
   RELEASE_CHANNELS,
   REPORT_FLOWS,
+  REPORT_FLOW_SURFACES,
   ReportStore,
   Room,
   SignalCipher,
@@ -84,7 +89,7 @@ import {
   urlButton,
   vcardFor,
   writeWav
-} from "./chunk-WBJDXCNU.js";
+} from "./chunk-JYVH6AKT.js";
 import {
   compressSession,
   listSessions,
@@ -327,17 +332,21 @@ var MemoryStore = class {
   }
 };
 export {
+  ALL_REPORT_FLOWS,
   ANTIBAN_DEFAULTS,
   AntiBan,
   AntiBanError,
   AppStateCollection,
   Browsers,
+  CHAT_LIST_TYPES,
   CHAT_THEME_IDS,
   Client,
+  ConnectionClosedError,
   DEFAULT_HISTORY_SYNC,
   DEVICE_PROFILES,
   FrameDecoder,
   GroupCache,
+  GroupHistoryRejectedError,
   HISTORY_SYNC_FLAGS,
   MemoryAuthStore,
   MemorySignalStorage,
@@ -348,6 +357,7 @@ export {
   ProtocolLogger,
   RELEASE_CHANNELS,
   REPORT_FLOWS,
+  REPORT_FLOW_SURFACES,
   ReportStore,
   Room,
   SignalCipher,
