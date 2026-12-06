@@ -89,7 +89,7 @@ import {
   urlButton,
   vcardFor,
   writeWav
-} from "./chunk-JYVH6AKT.js";
+} from "./chunk-ICPHZLPE.js";
 import {
   compressSession,
   listSessions,
@@ -135,7 +135,7 @@ function serialize(client, raw) {
     const own = build(client, { ...raw, from: destination, message: wrapped });
     own.fromMe = true;
     own.key.fromMe = true;
-    own.sender = jidNormalizedUser(raw.participant ?? raw.from);
+    own.sender = raw.senderJid ?? jidNormalizedUser(raw.participant ?? raw.from);
     return own;
   }
   return build(client, raw);
@@ -143,7 +143,7 @@ function serialize(client, raw) {
 function build(client, raw) {
   const chat = raw.from;
   const isGroup = isJidGroup(chat);
-  const sender = jidNormalizedUser(raw.participant ?? chat);
+  const sender = raw.senderJid ?? jidNormalizedUser(raw.participant ?? chat);
   const content = normalizeMessageContent(raw.message);
   const type = getContentType(content);
   const inner = asObject(type ? content?.[type] : void 0);
@@ -186,6 +186,8 @@ function build(client, raw) {
     id: raw.id,
     chat,
     sender,
+    senderJid: raw.senderJid ?? (sender.endsWith("@s.whatsapp.net") ? sender : void 0),
+    senderLid: raw.senderLid,
     pushName: raw.pushName ?? "",
     fromMe,
     isGroup,

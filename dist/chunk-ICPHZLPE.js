@@ -4745,6 +4745,18 @@ var Receiver = class {
           this.d.onOwnDeviceSent?.(id);
         const decoded = { id, from, message: msg.json };
         if (participant) decoded.participant = participant;
+        const acting = participant ?? from;
+        if (acting.endsWith("@lid") || acting.endsWith("@s.whatsapp.net")) {
+          const self2 = jidNormalizedUser(acting);
+          const other = this.d.lids.swap(acting);
+          if (acting.endsWith("@lid")) {
+            decoded.senderLid = self2;
+            if (other) decoded.senderJid = other;
+          } else {
+            decoded.senderJid = self2;
+            if (other) decoded.senderLid = other;
+          }
+        }
         const ts = Number(node.attrs["t"]);
         if (ts) decoded.timestamp = ts;
         if (node.attrs["notify"]) decoded.pushName = node.attrs["notify"];

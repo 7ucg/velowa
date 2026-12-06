@@ -3,7 +3,7 @@ import type { AuthCreds } from '../auth/creds.js'
 import type { BinaryNode } from '../codec/index.js'
 import { newPreKeys } from '../crypto/signal.js'
 import type { RemovableSignalStorage, SignalCipher } from '../crypto/signal.js'
-import { jidDecode, signalAddress, signalAddressString } from '../jid.js'
+import { jidDecode, jidNormalizedUser, signalAddress, signalAddressString } from '../jid.js'
 import type { ProtocolLogger } from '../logging/protocol-logger.js'
 import { callAck } from './features/call/call-events.js'
 import {
@@ -182,6 +182,10 @@ export interface DecodedMessage {
 	id: string
 	from: string
 	participant?: string
+	/** The sender in phone-number form (`<n>@s.whatsapp.net`), resolved via the LID map when known. */
+	senderJid?: string
+	/** The sender in LID form (`<n>@lid`), resolved via the LID map when known. */
+	senderLid?: string
 	timestamp?: number
 	pushName?: string
 	/** The server's `reporting_tag` and the sender's token (for reports); present on end-to-end encrypted messages. */
@@ -692,6 +696,19 @@ export class Receiver {
 					this.d.onOwnDeviceSent?.(id)
 				const decoded: DecodedMessage = { id, from, message: msg.json }
 				if (participant) decoded.participant = participant
+				// Attach the sender in BOTH forms (phone-number JID and LID), resolved via the LID map.
+				const acting = participant ?? from
+				if (acting.endsWith('@lid') || acting.endsWith('@s.whatsapp.net')) {
+					const self = jidNormalizedUser(acting)
+					const other = this.d.lids.swap(acting)
+					if (acting.endsWith('@lid')) {
+						decoded.senderLid = self
+						if (other) decoded.senderJid = other
+					} else {
+						decoded.senderJid = self
+						if (other) decoded.senderLid = other
+					}
+				}
 				const ts = Number(node.attrs['t'])
 				if (ts) decoded.timestamp = ts
 				if (node.attrs['notify']) decoded.pushName = node.attrs['notify']

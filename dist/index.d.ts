@@ -680,6 +680,10 @@ interface DecodedMessage {
     id: string;
     from: string;
     participant?: string;
+    /** The sender in phone-number form (`<n>@s.whatsapp.net`), resolved via the LID map when known. */
+    senderJid?: string;
+    /** The sender in LID form (`<n>@lid`), resolved via the LID map when known. */
+    senderLid?: string;
     timestamp?: number;
     pushName?: string;
     /** The server's `reporting_tag` and the sender's token (for reports); present on end-to-end encrypted messages. */
@@ -4151,8 +4155,12 @@ interface Message {
     id: string;
     /** The chat: a user, a group (`@g.us`) or a channel. */
     chat: string;
-    /** Who wrote it (inside a group: the member). */
+    /** Who wrote it (inside a group: the member). Always the phone-number JID when it is known. */
     sender: string;
+    /** The sender's phone-number JID (`<n>@s.whatsapp.net`), when known. */
+    senderJid: string | undefined;
+    /** The sender's LID (`<n>@lid`), when known. */
+    senderLid: string | undefined;
     pushName: string;
     fromMe: boolean;
     isGroup: boolean;

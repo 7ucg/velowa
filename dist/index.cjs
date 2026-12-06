@@ -5962,6 +5962,18 @@ var Receiver = class {
           this.d.onOwnDeviceSent?.(id);
         const decoded = { id, from, message: msg.json };
         if (participant) decoded.participant = participant;
+        const acting = participant ?? from;
+        if (acting.endsWith("@lid") || acting.endsWith("@s.whatsapp.net")) {
+          const self2 = jidNormalizedUser(acting);
+          const other = this.d.lids.swap(acting);
+          if (acting.endsWith("@lid")) {
+            decoded.senderLid = self2;
+            if (other) decoded.senderJid = other;
+          } else {
+            decoded.senderJid = self2;
+            if (other) decoded.senderLid = other;
+          }
+        }
         const ts = Number(node.attrs["t"]);
         if (ts) decoded.timestamp = ts;
         if (node.attrs["notify"]) decoded.pushName = node.attrs["notify"];
@@ -24919,7 +24931,7 @@ function serialize2(client, raw) {
     const own = build(client, { ...raw, from: destination, message: wrapped });
     own.fromMe = true;
     own.key.fromMe = true;
-    own.sender = jidNormalizedUser(raw.participant ?? raw.from);
+    own.sender = raw.senderJid ?? jidNormalizedUser(raw.participant ?? raw.from);
     return own;
   }
   return build(client, raw);
@@ -24927,7 +24939,7 @@ function serialize2(client, raw) {
 function build(client, raw) {
   const chat = raw.from;
   const isGroup = isJidGroup(chat);
-  const sender = jidNormalizedUser(raw.participant ?? chat);
+  const sender = raw.senderJid ?? jidNormalizedUser(raw.participant ?? chat);
   const content = normalizeMessageContent(raw.message);
   const type = getContentType(content);
   const inner = asObject(type ? content?.[type] : void 0);
@@ -24970,6 +24982,8 @@ function build(client, raw) {
     id: raw.id,
     chat,
     sender,
+    senderJid: raw.senderJid ?? (sender.endsWith("@s.whatsapp.net") ? sender : void 0),
+    senderLid: raw.senderLid,
     pushName: raw.pushName ?? "",
     fromMe,
     isGroup,

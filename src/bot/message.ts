@@ -37,8 +37,12 @@ export interface Message {
 	id: string
 	/** The chat: a user, a group (`@g.us`) or a channel. */
 	chat: string
-	/** Who wrote it (inside a group: the member). */
+	/** Who wrote it (inside a group: the member). Always the phone-number JID when it is known. */
 	sender: string
+	/** The sender's phone-number JID (`<n>@s.whatsapp.net`), when known. */
+	senderJid: string | undefined
+	/** The sender's LID (`<n>@lid`), when known. */
+	senderLid: string | undefined
 	pushName: string
 	fromMe: boolean
 	isGroup: boolean
@@ -111,7 +115,7 @@ export function serialize(client: Client, raw: DecodedMessage): Message {
 		const own = build(client, { ...raw, from: destination, message: wrapped })
 		own.fromMe = true
 		own.key.fromMe = true // the same object `react()`, `delete()` and `markRead()` use
-		own.sender = jidNormalizedUser(raw.participant ?? raw.from)
+		own.sender = raw.senderJid ?? jidNormalizedUser(raw.participant ?? raw.from)
 		return own
 	}
 	return build(client, raw)
@@ -120,7 +124,9 @@ export function serialize(client: Client, raw: DecodedMessage): Message {
 function build(client: Client, raw: DecodedMessage): Message {
 	const chat = raw.from
 	const isGroup = isJidGroup(chat)
-	const sender = jidNormalizedUser(raw.participant ?? chat)
+	// Always prefer the phone-number JID for `sender`; fall back to the raw address only when no
+	// mapping is known yet (so `sender` is a @lid only when its phone number is genuinely unknown).
+	const sender = raw.senderJid ?? jidNormalizedUser(raw.participant ?? chat)
 	const content = normalizeMessageContent(raw.message)
 	const type = getContentType(content)
 	const inner = asObject(type ? content?.[type] : undefined)
@@ -165,6 +171,8 @@ function build(client: Client, raw: DecodedMessage): Message {
 		id: raw.id,
 		chat,
 		sender,
+		senderJid: raw.senderJid ?? (sender.endsWith('@s.whatsapp.net') ? sender : undefined),
+		senderLid: raw.senderLid,
 		pushName: raw.pushName ?? '',
 		fromMe,
 		isGroup,
