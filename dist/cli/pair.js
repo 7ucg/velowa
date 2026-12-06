@@ -7,7 +7,7 @@
 import {
   Client,
   ProtocolLogger
-} from "../chunk-ICPHZLPE.js";
+} from "../chunk-NAAZH3IH.js";
 import "../chunk-UJTLWSE6.js";
 
 // src/cli/pair.ts

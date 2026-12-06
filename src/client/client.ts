@@ -479,6 +479,8 @@ export class Client {
 	#conn: Connection | undefined
 	#receiver: Receiver | undefined
 	#sender: Sender | undefined
+	/** The live lid<->phone-number map, used to add a JID beside every `@lid` an event carries. */
+	#lids: LidMap | undefined
 	#qrTimer: NodeJS.Timeout | undefined
 	#keepAlive: NodeJS.Timeout | undefined
 	/** Last time ANY node arrived on the current connection - a dead/half-open socket (sends still work,
@@ -536,6 +538,50 @@ export class Client {
 		checkDeviceConfig(options.config ?? {})
 		this.#config = { ...DEFAULT_CONFIG, ...options.config }
 		if (options.antiban) this.antiban = new AntiBan(options.antiban === true ? {} : options.antiban)
+		// Every emitted event that carries a `@lid` also gets the phone-number JID beside it
+		// (a `<key>Jid` sibling), resolved from the lid-map, so consumers always see both forms.
+		const emit = this.#events.emit.bind(this.#events)
+		this.#events.emit = ((event, payload) =>
+			emit(event, this.#augmentLids(event, payload))) as TypedEmitter<ClientEvents>['emit']
+	}
+
+	/**
+	 * Add a phone-number-JID sibling wherever an event payload carries a `@lid`, so every event exposes both
+	 * forms: a scalar `foo: "<n>@lid"` gains `fooJid: "<n>@s.whatsapp.net"`, and an array `foo: [...@lid]` gains
+	 * `fooJid: [...]` with each known lid mapped. Non-destructive (only adds `<key>Jid` keys, never changes an
+	 * existing field) and in place on the freshly built payload. `message` and the bulk history events are
+	 * skipped: a message already carries `senderJid`/`senderLid`, and walking a full history is not worth it.
+	 */
+	#augmentLids<K extends keyof ClientEvents>(event: K, payload: ClientEvents[K]): ClientEvents[K] {
+		const lids = this.#lids
+		const SKIP = new Set(['message', 'history', 'history.group', 'history.full-sync-response'])
+		if (!lids || SKIP.has(event as string) || !payload || typeof payload !== 'object')
+			return payload
+		const isLid = (v: unknown): v is string => typeof v === 'string' && v.endsWith('@lid')
+		const seen = new WeakSet<object>()
+		const walk = (node: unknown): void => {
+			if (!node || typeof node !== 'object' || Buffer.isBuffer(node) || seen.has(node)) return
+			seen.add(node)
+			if (Array.isArray(node)) {
+				for (const el of node) walk(el)
+				return
+			}
+			const obj = node as Record<string, unknown>
+			for (const key of Object.keys(obj)) {
+				if (key.endsWith('Jid')) continue
+				const val = obj[key]
+				const jidKey = `${key}Jid`
+				if (isLid(val)) {
+					const j = lids.swap(val)
+					if (j && !(jidKey in obj)) obj[jidKey] = j
+				} else if (Array.isArray(val) && val.some(isLid) && !(jidKey in obj)) {
+					obj[jidKey] = val.map((v) => (isLid(v) ? (lids.swap(v) ?? v) : v))
+				}
+				walk(val)
+			}
+		}
+		walk(payload)
+		return payload
 	}
 
 	/** The outgoing-message limiter, when the `antiban` option is on. */
@@ -3989,6 +4035,7 @@ export class Client {
 		this.#signalStorage = storage
 		const cipher = createSignalCipher(storage)
 		const lids = new LidMap(join(this.#signalDir, 'lid-map.json'))
+		this.#lids = lids
 		if (creds.me?.lid) lids.set(creds.me.id, creds.me.lid)
 		const receiver = new Receiver({
 			creds,
